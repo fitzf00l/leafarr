@@ -3,7 +3,7 @@
   "short_name": "Leafarr",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f1420",
-  "theme_color": "#0f1420",
+  "background_color": "#0c1812",
+  "theme_color": "#0c1812",
   "icons": [{ "src": "/logo.svg?v=greenleaf", "sizes": "any", "type": "image/svg+xml" }]
 }

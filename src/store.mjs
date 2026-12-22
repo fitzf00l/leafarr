@@ -59,7 +59,7 @@ function settingsFromEnv() {
       contentLanguage: (env.CONTENT_LANGUAGE || 'english').toLowerCase(),
       discoverGenres: String(env.DISCOVER_GENRES || 'fantasy,science_fiction,mystery_and_detective_stories,romance,history,biography').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
       hiddenGenres: [],
-      rowItems: 18,
+      rowItems: 36,
       defaultPermissions: { ...DEFAULT_PERMISSIONS },
       tagRequester: true,
       appUrl: appUrl(env.APP_URL),

@@ -81,7 +81,7 @@ function applySettings(body) {
       const list = Array.isArray(g.discoverGenres) ? g.discoverGenres : String(g.discoverGenres || '').split(/[;,]/);
       s.general.discoverGenres = list.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 12);
     }
-    if (g.rowItems !== undefined) s.general.rowItems = Math.min(40, Math.max(8, Number(g.rowItems) || 18));
+    if (g.rowItems !== undefined) s.general.rowItems = Math.min(48, Math.max(8, Number(g.rowItems) || 36));
     if (g.defaultPermissions) {
       s.general.defaultPermissions = {
         request: bool(g.defaultPermissions.request), autoApprove: bool(g.defaultPermissions.autoApprove),
@@ -272,13 +272,15 @@ route('GET', '/api/config', USER, () => ({
   language: state.settings.general.contentLanguage,
   catalog: catalogName(),
   chaptarr: chaptarrEnabled(),
+  rowItems: Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36)),
 }));
+const discoverRowLimit = () => Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36));
 route('GET', '/api/discover', USER, async () => {
-  const rows = await discoverRows(state.settings.general.discoverGenres, state.settings.general.rowItems || 18);
+  const rows = await discoverRows(state.settings.general.discoverGenres, 200);
   return Promise.all(rows.map(async (r) => ({ ...r, items: await annotate(r.items) })));
 });
 route('GET', '/api/lists', USER, async () => {
-  const rows = await discoverRows([], state.settings.general.rowItems || 18);
+  const rows = await discoverRows([], discoverRowLimit());
   return Promise.all(rows.filter((r) => r.id === 'want-to-read' || r.id === 'currently-reading').map(async (r) => ({ ...r, items: await annotate(r.items) })));
 });
 route('GET', '/api/search', USER, async ({ url }) => {
@@ -297,7 +299,7 @@ route('GET', /^\/api\/author\/(OL\d+A|HC\d+)$/, USER, async ({ m, user }) => {
   const author = await getAuthor(m[1]);
   const books = await annotate(await authorBooks(m[1], { limit: 200 }));
   const watch = state.watches.find((w) => w.authorId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
-  return { ...author, books, watch: watch ? publicWatch(watch) : null };
+  return { ...author, books, booksCount: books.length, watch: watch ? publicWatch(watch) : null };
 });
 route('GET', '/api/series', USER, async ({ url }) => {
   const q = (url.searchParams.get('q') || '').trim();

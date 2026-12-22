@@ -2,6 +2,7 @@
 import { state } from './store.mjs';
 import { cached, fetchJson, langName, stripHtml } from './util.mjs';
 import * as hardcover from './hardcover.mjs';
+import { isComicBook } from './hardcover.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
 export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
@@ -80,21 +81,22 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
       ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
       : `${OL}/search.json?q=${encodeURIComponent(query)}&limit=${limit}&fields=${SEARCH_FIELDS}`;
     const d = await fetchJson(url, { headers: UA }, 20000);
-    return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+    return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
   });
 }
 
-export async function subjectBooks(subject, { limit = 18 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit });
+export async function subjectBooks(subject, { limit = 18, offset = 0 } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit, offset });
   const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
   if (!id) return [];
-  return cached(`subject:${id}:${limit}`, 30 * 60e3, async () => {
+  const start = Math.max(0, Number(offset) || 0);
+  return cached(`subject:${id}:${limit}:${start}`, 30 * 60e3, async () => {
     const q = `subject:${id.replace(/_/g, ' ')}`;
-    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
-    const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id));
+    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
+    const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
     if (items.length) return items;
-    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}`);
-    return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id);
+    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}&offset=${start}`);
+    return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id && !isComicBook(b));
   });
 }
 
@@ -105,7 +107,7 @@ export async function trendingBooks({ limit = 18 } = {}) {
     return (d.works || []).map((w) => fromSearchDoc({
       key: w.key, title: w.title, author_name: w.author_name, author_key: w.author_key,
       cover_i: w.cover_i, first_publish_year: w.first_publish_year,
-    })).filter((b) => b.id);
+    })).filter((b) => b.id && !isComicBook(b));
   });
 }
 
@@ -125,6 +127,14 @@ export async function discoverRows(genres, limit = 18) {
     } catch { /* skip a genre that Open Library does not know */ }
   }
   return rows;
+}
+
+export const ownedDiscoverBook = (book) =>
+  book?.library?.ebook?.state === 'available' || book?.library?.audiobook?.state === 'available';
+
+export function fillDiscoverRow(items, limit, hideOwned) {
+  const kept = hideOwned ? (items || []).filter((book) => !ownedDiscoverBook(book)) : (items || []);
+  return kept.slice(0, limit);
 }
 
 const descText = (d) => (typeof d === 'string' ? d : d?.value || '');
@@ -183,7 +193,7 @@ export async function getBook(id) {
     const langScore = (e) => (e.language === want ? 4 : e.language === 'english' ? 2 : 0) + (e.ebook ? 2 : 0) + (e.isbn ? 1 : 0);
     editions.sort((a, b) => langScore(b) - langScore(a));
     const pick = editions[0] || null;
-    return {
+    const book = {
       id: workKey,
       title: work.title || 'Untitled',
       authors,
@@ -202,6 +212,10 @@ export async function getBook(id) {
         ...editions.filter((e) => !e.ebook && !e.audiobook).slice(0, 8),
       ],
     };
+    if (isComicBook({ title: work.title, subjects: work.subjects || [] })) {
+      throw Object.assign(new Error('invalid_book'), { code: 'invalid_book' });
+    }
+    return book;
   });
 }
 
@@ -254,7 +268,7 @@ export async function authorBooks(id, { limit = 200 } = {}) {
       year: null,
       isbn: '',
       series: null,
-    })).filter((b) => /^OL\d+W$/.test(b.id));
+    })).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
   });
 }
 

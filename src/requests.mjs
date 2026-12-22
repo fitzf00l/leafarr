@@ -46,15 +46,34 @@ async function walkLibrary(dir, exts, out = []) {
   return out;
 }
 
+function libraryRootFor(filePath) {
+  const resolved = path.resolve(filePath);
+  const audioRoot = path.resolve(AUDIOBOOK_DIR);
+  return resolved === audioRoot || resolved.startsWith(audioRoot + path.sep) ? AUDIOBOOK_DIR : LIBRARY_DIR;
+}
+
+function titleKeys(title, authorName) {
+  const cleaned = cleanTitle(String(title || '').replace(/\s*\(\d{4}\)\s*$/, ''));
+  const keys = [norm(cleaned)];
+  if (authorName) {
+    const stripped = cleaned.replace(new RegExp(authorName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig'), ' ');
+    keys.push(norm(stripped));
+  }
+  return [...new Set(keys.filter(Boolean))];
+}
+
 function itemFromPath(root, p, mediaType) {
   const rel = path.relative(root, p);
   const parts = rel.split(path.sep);
   const fileTitle = path.basename(p, path.extname(p));
   const author = parts.length >= 2 ? parts[0] : '';
-  const title = mediaType === 'audiobook' && parts.length >= 3 ? parts[1] : fileTitle;
+  const folderTitle = parts.length >= 3 ? parts[1] : '';
+  const title = folderTitle || fileTitle;
+  const keys = [...new Set([...titleKeys(title, author), ...titleKeys(fileTitle, author)])];
   return {
     path: p,
-    key: norm(cleanTitle(String(title).replace(/\s*\(\d{4}\)\s*$/, ''))),
+    key: keys[0] || '',
+    keys,
     author: norm(firstAuthor(author)),
     title,
     authorName: author,
@@ -65,25 +84,45 @@ function itemFromPath(root, p, mediaType) {
 let libraryCache = { at: 0, ebook: [], audiobook: [] };
 async function libraryItems() {
   if (Date.now() - libraryCache.at < 30e3) return libraryCache;
-  const ebookFiles = await walkLibrary(LIBRARY_DIR, EBOOK_EXT);
-  const audioFiles = await walkLibrary(AUDIOBOOK_DIR, AUDIO_EXT);
+  const ebookFiles = [...await walkLibrary(LIBRARY_DIR, EBOOK_EXT), ...await walkLibrary(AUDIOBOOK_DIR, EBOOK_EXT)];
+  const audioFiles = [...await walkLibrary(AUDIOBOOK_DIR, AUDIO_EXT), ...await walkLibrary(LIBRARY_DIR, AUDIO_EXT)];
   libraryCache = {
     at: Date.now(),
-    ebook: ebookFiles.map((p) => itemFromPath(LIBRARY_DIR, p, 'ebook')),
-    audiobook: audioFiles.map((p) => itemFromPath(AUDIOBOOK_DIR, p, 'audiobook')),
+    ebook: ebookFiles.map((p) => itemFromPath(libraryRootFor(p), p, 'ebook')),
+    audiobook: audioFiles.map((p) => itemFromPath(libraryRootFor(p), p, 'audiobook')),
   };
   return libraryCache;
+}
+
+function closeTitle(a, b) {
+  if (!a || !b || Math.min(a.length, b.length) < 8 || Math.abs(a.length - b.length) > 2) return false;
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) rows[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      rows[i][j] = Math.min(
+        rows[i - 1][j] + 1,
+        rows[i][j - 1] + 1,
+        rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+  }
+  return rows[a.length][b.length] <= 2;
+}
+
+function titleHit(item, key) {
+  return (item.keys || [item.key]).some((k) => k === key || k.includes(key) || key.includes(k) || closeTitle(k, key));
 }
 
 function inLibrary(items, book) {
   const key = norm(cleanTitle(book.title));
   for (const name of book.authors || []) {
     const author = norm(firstAuthor(name));
-    if (items.some((i) => (i.key === key || i.key.includes(key) || key.includes(i.key)) && (!author || !i.author || i.author === author))) {
+    if (items.some((i) => titleHit(i, key) && (!author || !i.author || i.author === author))) {
       return true;
     }
   }
-  return !(book.authors || []).length && items.some((i) => i.key === key);
+  return !(book.authors || []).length && items.some((i) => titleHit(i, key));
 }
 
 function requestStatus(bookId, mediaType) {

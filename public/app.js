@@ -38,6 +38,9 @@ let status = { user: null, setupRequired: false };
 let config = {};
 let requestFilter = 'all';
 let settingsTab = 'general';
+let hideOwned = localStorage.getItem('leafarr.hideOwned') === '1';
+let listMode = localStorage.getItem('leafarr.listMode') === '1';
+let discoverRowsCache = [];
 
 const api = async (path, opts = {}) => {
   const method = String(opts.method || 'GET').toUpperCase();
@@ -114,6 +117,38 @@ function card(book) {
     <img src="${esc(cover(book.cover))}" alt="" loading="lazy" onerror="this.src='/cover-placeholder.svg'">
     <div class="meta"><div class="title">${esc(book.title)}</div><div class="sub">${esc((book.authors || []).join(', '))}</div>${badge(book.status)}${formatBadges(book)}</div>
   </a>`;
+}
+
+function listRow(book) {
+  return `<a class="list-row" href="#/book/${esc(book.id)}">
+    <div class="list-main"><div class="title">${esc(book.title)}</div><div class="sub">${esc((book.authors || []).join(', ') || 'Unknown')}</div></div>
+    <div class="list-side">${badge(book.status)}${formatBadges(book)}</div>
+  </a>`;
+}
+
+function booksBlock(items, layout = 'grid', empty = '<p class="muted">Nothing here yet.</p>') {
+  if (!items.length) return empty;
+  if (listMode) return `<div class="book-list">${items.map(listRow).join('')}</div>`;
+  if (layout === 'row') return `<div class="row">${items.map(card).join('')}</div>`;
+  return `<div class="grid">${items.map(card).join('')}</div>`;
+}
+
+function viewToggleHtml() {
+  return `<button type="button" id="view-mode" class="icon-btn${listMode ? ' active' : ''}" aria-pressed="${listMode ? 'true' : 'false'}" aria-label="${listMode ? 'Show book covers' : 'Show list'}" title="${listMode ? 'Show book covers' : 'Show list'}">
+    ${listMode
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.2"/><rect x="13" y="4" width="7" height="7" rx="1.2"/><rect x="4" y="13" width="7" height="7" rx="1.2"/><rect x="13" y="13" width="7" height="7" rx="1.2"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/></svg>'}
+  </button>`;
+}
+
+function bindViewToggle(redraw) {
+  const btn = document.getElementById('view-mode');
+  if (!btn) return;
+  btn.onclick = () => {
+    listMode = !listMode;
+    localStorage.setItem('leafarr.listMode', listMode ? '1' : '0');
+    redraw();
+  };
 }
 
 async function refreshStatus() {
@@ -206,21 +241,54 @@ function renderRegister() {
 
 function rowsHtml(rows) {
   return rows.map((r) => `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
-    <div class="row">${r.items.map(card).join('') || '<p class="muted">Nothing here yet.</p>'}</div>`).join('');
+    ${booksBlock(r.items, 'row')}`).join('');
+}
+
+const ownedBook = (book) => book.library?.ebook?.state === 'available' || book.library?.audiobook?.state === 'available';
+
+function drawDiscover() {
+  const limit = Number(config.rowItems) || 36;
+  const rows = discoverRowsCache.map((r) => ({
+    ...r,
+    items: (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
+  }));
+  view.innerHTML = `<div class="filters">
+    <button type="button" id="hide-owned" class="icon-btn${hideOwned ? ' active' : ''}" aria-pressed="${hideOwned ? 'true' : 'false'}" aria-label="Filter out books I already have" title="Filter out books I already have">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.2 7.2V18l-3.6 1.8v-7.6L4 5z"/>${hideOwned ? '<path d="M5 19 19 5"/>' : ''}</svg>
+    </button>
+    ${viewToggleHtml()}
+  </div>` + rowsHtml(rows);
+  document.getElementById('hide-owned').onclick = () => {
+    hideOwned = !hideOwned;
+    localStorage.setItem('leafarr.hideOwned', hideOwned ? '1' : '0');
+    drawDiscover();
+  };
+  bindViewToggle(drawDiscover);
 }
 
 async function renderDiscover() {
   view.innerHTML = `<p class="muted">Loading catalog…</p>`;
-  const rows = await api('/api/discover');
-  view.innerHTML = rowsHtml(rows);
+  discoverRowsCache = await api('/api/discover');
+  drawDiscover();
 }
+
+let listsCache = null;
 
 async function renderLists() {
   view.innerHTML = `<h1>My lists</h1><p class="lead">Hardcover shelves for this account.</p><p class="muted">Loading lists…</p>`;
-  const rows = await api('/api/lists');
-  view.innerHTML = `<h1>My lists</h1><p class="lead">Hardcover shelves for this account.</p>` +
-    (rows.length ? rowsHtml(rows) : '<p class="muted">No Hardcover shelves yet. Add a token in Settings.</p>');
+  listsCache = await api('/api/lists');
+  drawLists();
 }
+
+function drawLists() {
+  const rows = listsCache || [];
+  view.innerHTML = `<h1>My lists</h1><p class="lead">Hardcover shelves for this account.</p>
+    <div class="filters">${viewToggleHtml()}</div>` +
+    (rows.length ? rowsHtml(rows) : '<p class="muted">No Hardcover shelves yet. Add a token in Settings.</p>');
+  bindViewToggle(drawLists);
+}
+
+let searchCache = null;
 
 async function renderSearch(q = '', genre = '') {
   view.innerHTML = `<h1>Search</h1><p class="lead">${q ? `Results for “${esc(q)}”` : 'Title, author, or ISBN.'}</p><div id="results"><p class="muted">${q || genre ? 'Searching…' : 'Type a title above.'}</p></div>`;
@@ -230,9 +298,18 @@ async function renderSearch(q = '', genre = '') {
     q ? api(`/api/authors?q=${encodeURIComponent(q)}`).catch(() => []) : [],
     q ? api(`/api/series?q=${encodeURIComponent(q)}`).catch(() => []) : [],
   ]);
+  searchCache = { q, genre, items, authors, series };
+  drawSearch();
+}
+
+function drawSearch() {
+  const { q, items, authors, series } = searchCache || { q: '', items: [], authors: [], series: [] };
+  view.innerHTML = `<h1>Search</h1><p class="lead">${q ? `Results for “${esc(q)}”` : 'Title, author, or ISBN.'}</p>
+    <div class="filters">${viewToggleHtml()}</div><div id="results"></div>`;
   const authorHtml = authors.length ? `<h2>Authors</h2><div class="author-grid">${authors.map(authorCard).join('')}</div>` : '';
   const seriesHtml = series.length ? `<h2>Series</h2><div class="author-grid">${series.map(seriesCard).join('')}</div>` : '';
-  document.getElementById('results').innerHTML = `${authorHtml}${seriesHtml}<h2>Books</h2>` + (items.length ? `<div class="grid">${items.map(card).join('')}</div>` : '<p class="muted">No matches.</p>');
+  document.getElementById('results').innerHTML = `${authorHtml}${seriesHtml}<h2>Books</h2>` + booksBlock(items, 'grid', '<p class="muted">No matches.</p>');
+  bindViewToggle(drawSearch);
 }
 
 const authorIdOf = (author) => author.foreignId || author.id;
@@ -284,9 +361,16 @@ async function renderAuthors(q = '') {
   document.getElementById('author-results').innerHTML = authors.length ? `<div class="author-grid">${authors.map(authorCard).join('')}</div>` : '<p class="muted">No authors found.</p>';
 }
 
+let authorCache = null;
+
 async function renderAuthor(id) {
   view.innerHTML = `<p class="muted">Loading author…</p>`;
-  const author = await api(`/api/author/${id}`);
+  authorCache = await api(`/api/author/${id}`);
+  drawAuthor(id);
+}
+
+function drawAuthor(id) {
+  const author = authorCache;
   view.innerHTML = `<div class="author-hero">
       <img src="${esc(cover(author.image))}" alt="" onerror="this.src='/cover-placeholder.svg'">
       <div>
@@ -299,8 +383,10 @@ async function renderAuthor(id) {
         </div>` : ''}
       </div>
     </div>
-    <h2>Books</h2>
-    <div class="grid">${(author.books || []).map(card).join('') || '<p class="muted">No books listed.</p>'}</div>`;
+    <div class="row-head"><h2>Books</h2><span class="count">${(author.books || []).length}</span></div>
+    <div class="filters">${viewToggleHtml()}</div>
+    ${booksBlock(author.books || [], 'grid', '<p class="muted">No books listed.</p>')}`;
+  bindViewToggle(() => drawAuthor(id));
   view.querySelectorAll('[data-bulk]').forEach((b) => b.onclick = async () => {
     if (!confirm(`Request missing ${b.dataset.bulk === 'both' ? 'ebooks and audiobooks' : b.dataset.bulk + 's'} by ${author.name}? This can create many requests.`)) return;
     b.disabled = true;
@@ -327,14 +413,23 @@ async function renderAuthor(id) {
   };
 }
 
+let seriesCache = null;
+
 async function renderSeries(id) {
   view.innerHTML = `<p class="muted">Loading series…</p>`;
-  const series = await api(`/api/series/${id}`);
+  seriesCache = await api(`/api/series/${id}`);
+  drawSeries(id);
+}
+
+function drawSeries(id) {
+  const series = seriesCache;
   view.innerHTML = `<h1>${esc(series.name)}</h1>
     <p class="lead">${series.authorId ? `<a class="series-link" href="#/author/${esc(series.authorId)}">${esc(series.author)}</a>` : esc(series.author || '')}${series.booksCount ? ` · ${esc(series.books.length)} books` : ''}</p>
     <p>${esc(series.overview || '')}</p>
     ${bulkButtons('series')}
-    <div class="grid">${(series.books || []).map(card).join('') || '<p class="muted">No books listed.</p>'}</div>`;
+    <div class="filters">${viewToggleHtml()}</div>
+    ${booksBlock(series.books || [], 'grid', '<p class="muted">No books listed.</p>')}`;
+  bindViewToggle(() => drawSeries(id));
   view.querySelectorAll('[data-bulk]').forEach((b) => b.onclick = async () => {
     if (!confirm(`Request missing ${b.dataset.bulk === 'both' ? 'ebooks and audiobooks' : b.dataset.bulk + 's'} in ${series.name}?`)) return;
     b.disabled = true;

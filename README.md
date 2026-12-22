@@ -5,6 +5,9 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 ## What it does
 
 - Discover and search Hardcover: covers, authors, series, ratings, editions, ISBN, plus Want to Read and Currently Reading shelves
+- Discover can hide books already in the library and still fill each row with more titles
+- Book listings can switch between cover cards and a compact list
+- Comics, graphic novels, and manga are left out of search, Discover, lists, authors, and series, including comic-only authors
 - Open Library remains available when Hardcover is not configured
 - Connect to Chaptarr so approved ebook and audiobook requests are monitored and searched there
 - Request an ebook, an audiobook, or both for the same title

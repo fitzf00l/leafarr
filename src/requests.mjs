@@ -235,7 +235,10 @@ export async function requestSeriesBooks(user, seriesId, mediaType = 'ebook') {
 export function publicWatch(w) {
   const u = state.users.find((x) => x.id === w.requestedBy);
   return {
-    id: w.id, authorId: w.authorId, authorName: w.authorName, mediaTypes: w.mediaTypes || ['ebook'],
+    id: w.id, kind: w.kind || (w.seriesId ? 'series' : 'author'),
+    authorId: w.authorId || '', authorName: w.authorName || w.seriesName || '',
+    seriesId: w.seriesId || '', seriesName: w.seriesName || '',
+    mediaTypes: w.mediaTypes || ['ebook'],
     createdAt: w.createdAt, lastCheck: w.lastCheck || null, knownCount: (w.knownBookIds || []).length,
     requestedBy: u ? { id: u.id, username: u.username } : null,
   };
@@ -255,7 +258,32 @@ export async function watchAuthor(user, author, mediaType = 'ebook') {
     return publicWatch(existing);
   }
   const watch = {
-    id: randomId(5), authorId: author.foreignId, authorName: author.name, mediaTypes,
+    id: randomId(5), kind: 'author', authorId: author.foreignId, authorName: author.name, mediaTypes,
+    requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
+  };
+  state.watches.push(watch);
+  await save.watches();
+  return publicWatch(watch);
+}
+
+export async function watchSeries(user, series, mediaType = 'ebook') {
+  if (!can(user, 'request')) throw new UserError('forbidden', {}, 403);
+  const mediaTypes = mediaList(mediaType);
+  const existing = state.watches.find((w) => w.seriesId === series.id && w.requestedBy === user.id);
+  const books = await seriesBooks(series.id, { limit: 80 });
+  if (existing) {
+    existing.kind = 'series';
+    existing.mediaTypes = mediaTypes;
+    existing.seriesName = series.name;
+    existing.authorName = series.author || existing.authorName || series.name;
+    existing.knownBookIds = [...new Set([...(existing.knownBookIds || []), ...books.map((b) => b.id)])];
+    existing.updatedAt = new Date().toISOString();
+    await save.watches();
+    return publicWatch(existing);
+  }
+  const watch = {
+    id: randomId(5), kind: 'series', seriesId: series.id, seriesName: series.name,
+    authorId: series.authorId || '', authorName: series.author || series.name, mediaTypes,
     requestedBy: user.id, createdAt: new Date().toISOString(), knownBookIds: books.map((b) => b.id), lastCheck: Date.now(),
   };
   state.watches.push(watch);
@@ -264,7 +292,7 @@ export async function watchAuthor(user, author, mediaType = 'ebook') {
 }
 
 export async function unwatchAuthor(user, id) {
-  const watch = state.watches.find((w) => w.id === id || w.authorId === id);
+  const watch = state.watches.find((w) => w.id === id || w.authorId === id || w.seriesId === id);
   if (!watch) throw new UserError('not_found', {}, 404);
   if (watch.requestedBy !== user.id && user.role !== 'admin') throw new UserError('forbidden', {}, 403);
   state.watches = state.watches.filter((w) => w.id !== watch.id);
@@ -281,20 +309,22 @@ export async function pollWatches() {
     const user = state.users.find((u) => u.id === watch.requestedBy && !u.disabled);
     if (!user || !can(user, 'request')) continue;
     try {
-      const books = await authorBooks(watch.authorId, { limit: 200 });
+      const seriesWatch = watch.kind === 'series' || !!watch.seriesId;
+      const books = seriesWatch ? await seriesBooks(watch.seriesId, { limit: 80 }) : await authorBooks(watch.authorId, { limit: 200 });
       const known = new Set(watch.knownBookIds || []);
       const fresh = books.filter((b) => !known.has(b.id));
       if (fresh.length) {
         for (const media of watch.mediaTypes || ['ebook']) {
           await createBulkRequests(user, fresh, media);
         }
-        log(`Author watch ${watch.authorName}: ${fresh.length} new book${fresh.length === 1 ? '' : 's'}`);
+        const label = seriesWatch ? `Series watch ${watch.seriesName || watch.authorName}` : `Author watch ${watch.authorName}`;
+        log(`${label}: ${fresh.length} new book${fresh.length === 1 ? '' : 's'}`);
       }
       watch.knownBookIds = [...new Set([...(watch.knownBookIds || []), ...books.map((b) => b.id)])];
       watch.lastCheck = Date.now();
       await save.watches();
     } catch (e) {
-      logWarn(`Author watch ${watch.authorName}:`, e.code || e.message);
+      logWarn(`${watch.kind === 'series' || watch.seriesId ? 'Series' : 'Author'} watch ${watch.seriesName || watch.authorName}:`, e.code || e.message);
     }
   }
   } finally {

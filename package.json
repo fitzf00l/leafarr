@@ -1,12 +1,12 @@
 {
   "name": "leafarr",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "description": "Request ebooks and audiobooks through Chaptarr, Hardcover, and Open Library",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check src/util.mjs && node --check src/store.mjs && node --check src/auth.mjs && node --check src/catalog.mjs && node --check src/hardcover.mjs && node --check src/chaptarr.mjs && node --check src/indexers.mjs && node --check src/downloads.mjs && node --check src/qbit.mjs && node --check src/sab.mjs && node --check src/nzbget.mjs && node --check src/transmission.mjs && node --check src/naming.mjs && node --check src/requests.mjs && node --check src/notify.mjs && node --check public/app.js",
+    "check": "node --check server.mjs && node --check src/util.mjs && node --check src/store.mjs && node --check src/auth.mjs && node --check src/catalog.mjs && node --check src/hardcover.mjs && node --check src/chaptarr.mjs && node --check src/indexers.mjs && node --check src/downloads.mjs && node --check src/qbit.mjs && node --check src/sab.mjs && node --check src/nzbget.mjs && node --check src/transmission.mjs && node --check src/naming.mjs && node --check src/requests.mjs && node --check src/library.mjs && node --check src/notify.mjs && node --check public/app.js",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {

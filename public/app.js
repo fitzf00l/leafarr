@@ -99,9 +99,10 @@ function markNav() {
   const key = hash.startsWith('/book') || hash.startsWith('/search') || hash.startsWith('/series') ? 'discover'
     : hash.startsWith('/requests') || hash.startsWith('/manual') ? 'requests'
       : hash.startsWith('/lists') ? 'lists'
-        : hash.startsWith('/author') ? 'authors'
+        : hash === '/authors' || hash.startsWith('/authors?') || hash.startsWith('/author/') ? 'authors'
           : hash.startsWith('/users') ? 'users'
             : hash.startsWith('/settings') ? 'settings'
+              : hash.startsWith('/setup') ? 'authors'
               : hash.startsWith('/more') ? 'more' : 'discover';
   document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === key));
 }
@@ -246,13 +247,36 @@ function rowsHtml(rows) {
 
 const ownedBook = (book) => book.library?.ebook?.state === 'available' || book.library?.audiobook?.state === 'available';
 
+function setupBanner() {
+  const lib = status.library;
+  if (!lib?.offerWizard) return '';
+  const empty = lib.empty ? ' The library folder is empty.' : '';
+  const unfinished = lib.wizardCompleted ? '' : ' Library setup has not been finished.';
+  return `<div class="setup-banner">
+    <p>Add authors and series you already own.${empty}${unfinished}</p>
+    <div class="actions" style="margin:0">
+      <a class="btn" href="#/setup">Open library setup</a>
+      ${lib.wizardCompleted ? '' : '<button type="button" class="btn secondary" id="skip-setup">Not now</button>'}
+    </div>
+  </div>`;
+}
+
+function bindSetupBanner() {
+  const skip = document.getElementById('skip-setup');
+  if (skip) skip.onclick = () => {
+    sessionStorage.setItem('leafarr.wizardSkip', '1');
+    if (status.library) status.library.offerWizard = false;
+    drawDiscover();
+  };
+}
+
 function drawDiscover() {
   const limit = Number(config.rowItems) || 36;
   const rows = discoverRowsCache.map((r) => ({
     ...r,
     items: (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
   }));
-  view.innerHTML = `<div class="filters">
+  view.innerHTML = `${sessionStorage.getItem('leafarr.wizardSkip') === '1' ? '' : setupBanner()}<div class="filters">
     <button type="button" id="hide-owned" class="icon-btn${hideOwned ? ' active' : ''}" aria-pressed="${hideOwned ? 'true' : 'false'}" aria-label="Filter out books I already have" title="Filter out books I already have">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.2 7.2V18l-3.6 1.8v-7.6L4 5z"/>${hideOwned ? '<path d="M5 19 19 5"/>' : ''}</svg>
     </button>
@@ -264,6 +288,7 @@ function drawDiscover() {
     drawDiscover();
   };
   bindViewToggle(drawDiscover);
+  bindSetupBanner();
 }
 
 async function renderDiscover() {
@@ -336,15 +361,27 @@ function bulkButtons(kind) {
 }
 
 async function renderAuthors(q = '') {
-  const watches = await api('/api/watches');
+  const [watches, library] = await Promise.all([api('/api/watches'), api('/api/library').catch(() => ({ owned: { authors: [], series: [] } }))]);
+  const ownedAuthors = library.owned?.authors || [];
+  const ownedSeries = library.owned?.series || [];
   view.innerHTML = `<h1>Authors</h1>
     <p class="lead">Request every book by an author, or watch for new books.</p>
+    <div class="actions"><a class="btn secondary" href="#/setup">Library setup</a></div>
     <form class="search" id="author-search"><input id="author-q" type="search" placeholder="Search authors" value="${esc(q)}"></form>
+    <h2>In your library</h2>
+    ${ownedAuthors.length ? `<div class="author-grid">${ownedAuthors.map((a) => `<a class="author-card" href="${a.id ? `#/author/${esc(a.id)}` : '#/setup'}">
+      <img src="/cover-placeholder.svg" alt="">
+      <div><strong>${esc(a.name)}</strong><div class="muted">${esc(a.booksCount || 0)} book${a.booksCount === 1 ? '' : 's'} already owned</div></div>
+    </a>`).join('')}</div>` : '<p class="muted">No owned authors recorded yet.</p>'}
+    ${ownedSeries.length ? `<h2>Owned series</h2><div class="author-grid">${ownedSeries.map((s) => `<a class="author-card" href="${s.id ? `#/series/${esc(s.id)}` : '#/setup'}">
+      <img src="/cover-placeholder.svg" alt="">
+      <div><strong>${esc(s.name)}</strong><div class="muted">${esc(s.author || '')}${s.booksCount ? ` · ${esc(s.booksCount)} book${s.booksCount === 1 ? '' : 's'}` : ''}</div></div>
+    </a>`).join('')}</div>` : ''}
     <h2>Watching for new books</h2>
     <div id="watch-list">${watches.map((w) => `<div class="author-card">
       <img src="/cover-placeholder.svg" alt="">
-      <div><a class="series-link" href="#/author/${esc(w.authorId)}"><strong>${esc(w.authorName)}</strong></a>
-      <div class="muted">${esc((w.mediaTypes || []).join(', '))} · ${esc(w.requestedBy?.username || '')}</div></div>
+      <div><a class="series-link" href="#/${w.kind === 'series' || w.seriesId ? `series/${esc(w.seriesId)}` : `author/${esc(w.authorId)}`}"><strong>${esc(w.seriesName || w.authorName)}</strong></a>
+      <div class="muted">${esc(w.kind === 'series' || w.seriesId ? 'series' : (w.mediaTypes || []).join(', '))} · ${esc(w.requestedBy?.username || '')}</div></div>
       <button class="btn secondary" data-unwatch="${esc(w.id)}">Stop</button>
     </div>`).join('') || '<p class="muted">No author watches yet.</p>'}</div>
     <h2>Search</h2><div id="author-results"><p class="muted">${q ? 'Searching…' : 'Search for an author.'}</p></div>`;
@@ -427,9 +464,20 @@ function drawSeries(id) {
     <p class="lead">${series.authorId ? `<a class="series-link" href="#/author/${esc(series.authorId)}">${esc(series.author)}</a>` : esc(series.author || '')}${series.booksCount ? ` · ${esc(series.books.length)} books` : ''}</p>
     <p>${esc(series.overview || '')}</p>
     ${bulkButtons('series')}
+    ${can('request') ? `<div class="actions">${series.watch ? `<button class="btn secondary" id="unwatch-btn">Stop watching for new books</button>` : `<button class="btn secondary" id="watch-series">Watch new books</button>`}</div>` : ''}
     <div class="filters">${viewToggleHtml()}</div>
     ${booksBlock(series.books || [], 'grid', '<p class="muted">No books listed.</p>')}`;
   bindViewToggle(() => drawSeries(id));
+  const watchBtn = document.getElementById('watch-series');
+  if (watchBtn) watchBtn.onclick = async () => {
+    await api('/api/watches', { method: 'POST', body: { seriesId: id, mediaType: 'ebook' } });
+    await renderSeries(id);
+  };
+  const unwatchBtn = document.getElementById('unwatch-btn');
+  if (unwatchBtn) unwatchBtn.onclick = async () => {
+    await api(`/api/watches/${series.watch.id}`, { method: 'DELETE' });
+    await renderSeries(id);
+  };
   view.querySelectorAll('[data-bulk]').forEach((b) => b.onclick = async () => {
     if (!confirm(`Request missing ${b.dataset.bulk === 'both' ? 'ebooks and audiobooks' : b.dataset.bulk + 's'} in ${series.name}?`)) return;
     b.disabled = true;
@@ -680,6 +728,7 @@ async function renderSettings() {
         <label>Folder template</label><input name="folderTemplate" type="text" value="${esc(s.library.folderTemplate)}">
         <p class="muted">Ebook folder: ${esc(s.libraryDir)}</p>
         <p class="muted">Audiobook folder: ${esc(s.audiobookDir)}</p>
+        <div class="actions"><a class="btn secondary" href="#/setup">Open library setup</a></div>
       </div>
       <div class="panel" data-pane="hardcover" ${settingsTab === 'hardcover' ? '' : 'hidden'}><h2>Hardcover</h2>
         <label class="check"><input type="checkbox" name="hardcoverOn" ${s.hardcover?.enabled ? 'checked' : ''}> Use Hardcover for search and Discover</label>
@@ -758,6 +807,7 @@ async function renderSettings() {
         <p>Leafarr ${esc(status.version)} requests ebooks and audiobooks.</p>
         <p class="muted">Ebook folder: ${esc(s.libraryDir)}</p>
         <p class="muted">Audiobook folder: ${esc(s.audiobookDir)}</p>
+        <div class="actions"><a class="btn secondary" href="#/setup">Open library setup</a></div>
         <h2>Log</h2><pre id="log" class="muted" style="white-space:pre-wrap"></pre>
       </div>
       <div class="actions"><button class="btn" type="submit">Save changes</button></div>
@@ -845,6 +895,7 @@ function renderMore() {
   view.innerHTML = `<h1>More</h1><div class="actions">
     <a class="btn secondary" href="#/lists">My lists</a>
     <a class="btn secondary" href="#/authors">Authors</a>
+    <a class="btn secondary" href="#/setup">Library setup</a>
     <a class="btn secondary" href="#/manual">Manual request</a>
     ${status.user?.role === 'admin' ? '<a class="btn secondary" href="#/users">Users</a><a class="btn secondary" href="#/settings">Settings</a>' : ''}
     <button class="btn" id="more-out">Sign out</button>
@@ -852,9 +903,219 @@ function renderMore() {
   document.getElementById('more-out').onclick = doLogout;
 }
 
+const WIZARD_STEPS = ['Scan library', 'Authors and series', 'Add or monitor', 'Finish'];
+let wizardStep = 0;
+let wizardScan = null;
+let wizardPicks = { authors: {}, series: {} };
+
+function wizardKey(kind, item, index) {
+  return item.id || `${kind}:${item.name}:${index}`;
+}
+
+function wizardStepsHtml() {
+  return `<div class="wizard-steps">${WIZARD_STEPS.map((label, i) =>
+    `<span class="${i === wizardStep ? 'active' : i < wizardStep ? 'done' : ''}">${i + 1}. ${esc(label)}</span>`).join('')}</div>`;
+}
+
+function pickCard(kind, item, index) {
+  const key = wizardKey(kind, item, index);
+  const pick = wizardPicks[kind][key] || { add: !item.alreadyAdded, monitor: false };
+  wizardPicks[kind][key] = pick;
+  const sub = kind === 'authors'
+    ? `${item.booksCount || 0} book${item.booksCount === 1 ? '' : 's'}${item.matched ? ' · matched in catalog' : ' · from folder name'}${item.alreadyAdded ? ' · already added' : ''}`
+    : `${esc(item.author || '')}${item.booksCount ? ` · ${esc(item.booksCount)} book${item.booksCount === 1 ? '' : 's'}` : ''}${item.matched ? ' · matched in catalog' : ''}${item.alreadyAdded ? ' · already added' : ''}`;
+  const img = kind === 'authors' ? cover(item.image) : '/cover-placeholder.svg';
+  const canMonitor = can('request') && (kind === 'authors' ? !!item.id : /^HC\d+$/.test(item.id || ''));
+  return `<div class="pick-card">
+    <img src="${esc(img)}" alt="" onerror="this.src='/cover-placeholder.svg'">
+    <div><strong>${esc(item.name)}</strong><div class="muted">${sub}</div></div>
+    <div class="pick-actions">
+      <label><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="add" ${pick.add ? 'checked' : ''}> Add</label>
+      <label><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="monitor" ${pick.monitor ? 'checked' : ''} ${canMonitor ? '' : 'disabled'}> Monitor</label>
+    </div>
+  </div>`;
+}
+
+function bindWizardPicks() {
+  view.querySelectorAll('[data-pick]').forEach((el) => {
+    el.onchange = () => {
+      const pick = wizardPicks[el.dataset.pick][el.dataset.key] || { add: false, monitor: false };
+      pick[el.dataset.field] = el.checked;
+      if (el.dataset.field === 'monitor' && el.checked) pick.add = true;
+      wizardPicks[el.dataset.pick][el.dataset.key] = pick;
+    };
+  });
+}
+
+function selectedWizardItems() {
+  const take = (kind, list) => (list || []).map((item, index) => {
+    const key = wizardKey(kind, item, index);
+    const pick = wizardPicks[kind][key] || {};
+    return { ...item, add: !!pick.add, monitor: !!pick.monitor };
+  }).filter((item) => item.add || item.monitor);
+  return {
+    authors: take('authors', wizardScan?.authors),
+    series: take('series', wizardScan?.series),
+  };
+}
+
+async function renderLibrarySetup() {
+  const lib = status.library || await api('/api/library');
+  if (wizardStep === 0) {
+    view.innerHTML = `<h1>Library setup</h1>
+      <p class="lead">Walk through authors and series you already own. This records what is in your library, and does not request missing books.</p>
+      ${wizardStepsHtml()}
+      <div class="stat-row">
+        <div class="stat"><strong>${esc(lib.fileCount || 0)}</strong><span>Files found</span></div>
+        <div class="stat"><strong>${esc(lib.bookCount || 0)}</strong><span>Books</span></div>
+        <div class="stat"><strong>${lib.wizardCompleted ? 'Finished' : 'Not finished'}</strong><span>Setup</span></div>
+      </div>
+      <div class="panel">
+        <h2>Scan library</h2>
+        <p class="muted">Ebook folder: ${esc(lib.libraryDir || '')}</p>
+        <p class="muted">Audiobook folder: ${esc(lib.audiobookDir || '')}</p>
+        <p>${lib.empty ? 'No ebook or audiobook files are in the library folders yet. You can still finish, or add authors and series you own after a later scan.' : 'Review the folders, then scan to list authors and series already on disk.'}</p>
+        <div class="actions">
+          <button class="btn" id="scan-library">Scan library</button>
+          <a class="btn secondary" href="#/">Not now</a>
+        </div>
+        <div id="setup-msg"></div>
+      </div>`;
+    document.getElementById('scan-library').onclick = async () => {
+      const btn = document.getElementById('scan-library');
+      btn.disabled = true;
+      document.getElementById('setup-msg').innerHTML = '<p class="muted">Scanning library folders…</p>';
+      try {
+        wizardScan = await api('/api/library/scan');
+        wizardPicks = { authors: {}, series: {} };
+        wizardStep = 1;
+        await renderLibrarySetup();
+      } catch (err) {
+        document.getElementById('setup-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`;
+        btn.disabled = false;
+      }
+    };
+    return;
+  }
+  if (!wizardScan) {
+    wizardStep = 0;
+    return renderLibrarySetup();
+  }
+  if (wizardStep === 1) {
+    view.innerHTML = `<h1>Library setup</h1>
+      <p class="lead">Authors and series found in the library folders.</p>
+      ${wizardStepsHtml()}
+      <div class="stat-row">
+        <div class="stat"><strong>${esc(wizardScan.fileCount || 0)}</strong><span>Files found</span></div>
+        <div class="stat"><strong>${esc((wizardScan.authors || []).length)}</strong><span>Authors</span></div>
+        <div class="stat"><strong>${esc((wizardScan.series || []).length)}</strong><span>Series</span></div>
+      </div>
+      <h2>Authors</h2>
+      ${(wizardScan.authors || []).map((item, i) => pickCard('authors', item, i)).join('') || '<p class="muted">No authors found. Add files to the library folder and scan again, or finish setup.</p>'}
+      <h2>Series</h2>
+      ${(wizardScan.series || []).map((item, i) => pickCard('series', item, i)).join('') || '<p class="muted">No series found. Series appear when folder metadata or the catalog lists them.</p>'}
+      <div class="panel">
+        <h2>Add another author or series you already own</h2>
+        <form class="search" id="setup-search"><input id="setup-q" type="search" placeholder="Search authors or series"></form>
+        <div id="setup-results"></div>
+      </div>
+      <div class="actions">
+        <button class="btn secondary" id="setup-back">Back</button>
+        <button class="btn" id="setup-next">Continue</button>
+      </div>`;
+    bindWizardPicks();
+    document.getElementById('setup-back').onclick = () => { wizardStep = 0; renderLibrarySetup(); };
+    document.getElementById('setup-next').onclick = () => { wizardStep = 2; renderLibrarySetup(); };
+    document.getElementById('setup-search').onsubmit = async (e) => {
+      e.preventDefault();
+      const q = document.getElementById('setup-q').value.trim();
+      const box = document.getElementById('setup-results');
+      if (!q) return;
+      box.innerHTML = '<p class="muted">Searching…</p>';
+      try {
+        const [authors, series] = await Promise.all([
+          api(`/api/authors?q=${encodeURIComponent(q)}`),
+          api(`/api/series?q=${encodeURIComponent(q)}`).catch(() => []),
+        ]);
+        box.innerHTML = `${authors.map((a) => `<button type="button" class="btn secondary" data-add-author="${esc(a.foreignId)}" data-name="${esc(a.name)}">Add ${esc(a.name)}</button>`).join(' ')}
+          ${series.map((s) => `<button type="button" class="btn secondary" data-add-series="${esc(s.id)}" data-name="${esc(s.name)}" data-author="${esc(s.author || '')}">Add ${esc(s.name)}</button>`).join(' ')}`
+          || '<p class="muted">No matches.</p>';
+        box.querySelectorAll('[data-add-author]').forEach((b) => b.onclick = () => {
+          if (!(wizardScan.authors || []).some((a) => a.id === b.dataset.addAuthor)) {
+            wizardScan.authors.push({ id: b.dataset.addAuthor, name: b.dataset.name, booksCount: 0, matched: true, mediaTypes: ['ebook'] });
+          }
+          renderLibrarySetup();
+        });
+        box.querySelectorAll('[data-add-series]').forEach((b) => b.onclick = () => {
+          if (!(wizardScan.series || []).some((s) => s.id === b.dataset.addSeries)) {
+            wizardScan.series.push({ id: b.dataset.addSeries, name: b.dataset.name, author: b.dataset.author, booksCount: 0, matched: true });
+          }
+          renderLibrarySetup();
+        });
+      } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+    };
+    return;
+  }
+  if (wizardStep === 2) {
+    const chosen = selectedWizardItems();
+    view.innerHTML = `<h1>Library setup</h1>
+      <p class="lead">Confirm which authors and series to add or monitor. Adding records titles you already have.</p>
+      ${wizardStepsHtml()}
+      <h2>Authors</h2>
+      ${chosen.authors.map((a) => `<div class="list-row"><div class="list-main"><div class="title">${esc(a.name)}</div><div class="sub">${a.add ? 'Add' : ''}${a.add && a.monitor ? ' · ' : ''}${a.monitor ? 'Monitor new books' : ''}</div></div></div>`).join('') || '<p class="muted">No authors selected.</p>'}
+      <h2>Series</h2>
+      ${chosen.series.map((s) => `<div class="list-row"><div class="list-main"><div class="title">${esc(s.name)}</div><div class="sub">${s.add ? 'Add' : ''}${s.add && s.monitor ? ' · ' : ''}${s.monitor ? 'Monitor new books' : ''}</div></div></div>`).join('') || '<p class="muted">No series selected.</p>'}
+      <div class="actions">
+        <button class="btn secondary" id="setup-back">Back</button>
+        <button class="btn" id="setup-save">Add selected</button>
+      </div>
+      <div id="setup-msg"></div>`;
+    document.getElementById('setup-back').onclick = () => { wizardStep = 1; renderLibrarySetup(); };
+    document.getElementById('setup-save').onclick = async () => {
+      const btn = document.getElementById('setup-save');
+      btn.disabled = true;
+      try {
+        await api('/api/library/add', { method: 'POST', body: chosen });
+        wizardStep = 3;
+        await renderLibrarySetup();
+      } catch (err) {
+        document.getElementById('setup-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`;
+        btn.disabled = false;
+      }
+    };
+    return;
+  }
+  view.innerHTML = `<h1>Library setup</h1>
+    <p class="lead">Finish setup when you are ready. You can open this wizard again later from Authors, More, or Settings.</p>
+    ${wizardStepsHtml()}
+    <div class="panel">
+      <h2>Finish</h2>
+      <p>Owned authors and series are saved in the library data file. Discover, Requests, and Settings are unchanged.</p>
+      <div class="actions">
+        <button class="btn" id="setup-finish">Finish</button>
+        <a class="btn secondary" href="#/authors">View authors</a>
+      </div>
+      <div id="setup-msg"></div>
+    </div>`;
+  document.getElementById('setup-finish').onclick = async () => {
+    try {
+      await api('/api/library/wizard', { method: 'POST', body: { finish: true } });
+      await refreshStatus();
+      wizardStep = 0;
+      wizardScan = null;
+      sessionStorage.removeItem('leafarr.wizardSkip');
+      location.hash = '#/';
+    } catch (err) {
+      document.getElementById('setup-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`;
+    }
+  };
+}
+
 async function doLogout() {
   await api('/api/auth/logout', { method: 'POST', body: {} });
   status.user = null;
+  wizardStep = 0;
+  wizardScan = null;
   await boot();
 }
 
@@ -880,6 +1141,7 @@ async function route() {
     else if (hash.startsWith('/manual')) await renderManual();
     else if (hash.startsWith('/users') && status.user.role === 'admin') await renderUsers();
     else if (hash.startsWith('/settings') && status.user.role === 'admin') await renderSettings();
+    else if (hash.startsWith('/setup')) await renderLibrarySetup();
     else if (hash.startsWith('/more')) renderMore();
     else await renderDiscover();
   } catch (err) {
@@ -890,6 +1152,9 @@ async function route() {
 
 async function boot() {
   await refreshStatus();
+  if (status.user && status.library?.offerWizard && !status.library.wizardCompleted && !location.hash.replace(/^#\/?/, '') && sessionStorage.getItem('leafarr.wizardSkip') !== '1') {
+    location.hash = '#/setup';
+  }
   await route();
 }
 

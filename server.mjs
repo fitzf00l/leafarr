@@ -246,14 +246,14 @@ route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
 }));
 route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
   const user = await setupOwner(body);
-  await login(req, res, { username: body.username, password: body.password });
+  await login(req, res, { username: body.username, password: body.password, remember: true });
   return { user: publicUser(user) };
 });
 route('POST', '/api/auth/login', PUBLIC_ROUTE, async ({ req, res, body }) => ({ user: publicUser(await login(req, res, body)) }));
 route('POST', '/api/auth/register', PUBLIC_ROUTE, async ({ req, res, body }) => {
   if (setupRequired()) throw new UserError('setup_required', {}, 403);
   const user = await createLocalUser({ username: body.username, password: body.password, role: 'user' });
-  await login(req, res, { username: body.username, password: body.password });
+  await login(req, res, { username: body.username, password: body.password, remember: true });
   return { user: publicUser(user) };
 });
 route('POST', '/api/auth/logout', PUBLIC_ROUTE, async ({ req, res }) => { await logout(req, res); return { ok: true }; });

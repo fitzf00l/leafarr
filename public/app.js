@@ -194,6 +194,7 @@ function renderLogin() {
     <form id="login-form" class="auth-form">
       <label class="field"><span>Username</span><input name="username" autocomplete="username" required autofocus></label>
       <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <label class="check"><input type="checkbox" name="remember"> Keep me signed in</label>
       <div class="err" id="form-err" hidden></div>
       <button class="btn" type="submit">Sign in</button>
       <button class="btn secondary" type="button" id="to-register">Create account</button>
@@ -203,7 +204,7 @@ function renderLogin() {
     const fd = new FormData(e.target);
     const errEl = document.getElementById('form-err');
     try {
-      await api('/api/auth/login', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+      await api('/api/auth/login', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password'), remember: fd.get('remember') === 'on' } });
       await boot();
     } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
   };

@@ -918,7 +918,7 @@ function wizardStepsHtml() {
     `<span class="${i === wizardStep ? 'active' : i < wizardStep ? 'done' : ''}">${i + 1}. ${esc(label)}</span>`).join('')}</div>`;
 }
 
-function pickCard(kind, item, index) {
+function pickRow(kind, item, index) {
   const key = wizardKey(kind, item, index);
   const pick = wizardPicks[kind][key] || { add: !item.alreadyAdded, monitor: false };
   wizardPicks[kind][key] = pick;
@@ -927,24 +927,67 @@ function pickCard(kind, item, index) {
     : `${esc(item.author || '')}${item.booksCount ? ` · ${esc(item.booksCount)} book${item.booksCount === 1 ? '' : 's'}` : ''}${item.matched ? ' · matched in catalog' : ''}${item.alreadyAdded ? ' · already added' : ''}`;
   const img = kind === 'authors' ? cover(item.image) : '/cover-placeholder.svg';
   const canMonitor = can('request') && (kind === 'authors' ? !!item.id : /^HC\d+$/.test(item.id || ''));
-  return `<div class="pick-card">
-    <img src="${esc(img)}" alt="" onerror="this.src='/cover-placeholder.svg'">
-    <div><strong>${esc(item.name)}</strong><div class="muted">${sub}</div></div>
-    <div class="pick-actions">
-      <label><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="add" ${pick.add ? 'checked' : ''}> Add</label>
-      <label><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="monitor" ${pick.monitor ? 'checked' : ''} ${canMonitor ? '' : 'disabled'}> Monitor</label>
-    </div>
-  </div>`;
+  return `<tr>
+    <td><div class="pick-name">
+      <img src="${esc(img)}" alt="" onerror="this.src='/cover-placeholder.svg'">
+      <div><strong>${esc(item.name)}</strong><div class="muted">${sub}</div></div>
+    </div></td>
+    <td class="pick-col"><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="add" aria-label="Add ${esc(item.name)}" ${pick.add ? 'checked' : ''}></td>
+    <td class="pick-col"><input type="checkbox" data-pick="${kind}" data-key="${esc(key)}" data-field="monitor" aria-label="Monitor ${esc(item.name)}" ${pick.monitor ? 'checked' : ''} ${canMonitor ? '' : 'disabled'}></td>
+  </tr>`;
+}
+
+function pickTable(kind, items) {
+  if (!items?.length) return '';
+  const head = (field, label) => `<th scope="col" class="pick-col">
+    <span>${label}</span>
+    <button type="button" class="pick-all" data-pick-all="${field}" aria-label="Select all ${label} for ${kind}">Select all</button>
+  </th>`;
+  return `<div class="pick-wrap"><table class="pick-table" data-pick-table="${kind}">
+    <thead><tr><th scope="col">Name</th>${head('add', 'Add')}${head('monitor', 'Monitor')}</tr></thead>
+    <tbody>${items.map((item, i) => pickRow(kind, item, i)).join('')}</tbody>
+  </table></div>`;
+}
+
+function setWizardPick(el, checked) {
+  const pick = wizardPicks[el.dataset.pick][el.dataset.key] || { add: false, monitor: false };
+  pick[el.dataset.field] = checked;
+  if (el.dataset.field === 'monitor' && checked) pick.add = true;
+  wizardPicks[el.dataset.pick][el.dataset.key] = pick;
+}
+
+function syncPickTable(table) {
+  const kind = table.dataset.pickTable;
+  table.querySelectorAll('[data-pick]').forEach((el) => {
+    el.checked = !!wizardPicks[kind][el.dataset.key]?.[el.dataset.field];
+  });
+  table.querySelectorAll('[data-pick-all]').forEach((btn) => {
+    const field = btn.dataset.pickAll;
+    const available = [...table.querySelectorAll(`[data-pick][data-field="${field}"]:not(:disabled)`)];
+    const all = available.length > 0 && available.every((el) => el.checked);
+    btn.disabled = !available.length;
+    btn.textContent = all ? 'Clear' : 'Select all';
+    btn.setAttribute('aria-label', `${all ? 'Clear' : 'Select all'} ${field === 'add' ? 'Add' : 'Monitor'} for ${kind}`);
+  });
 }
 
 function bindWizardPicks() {
-  view.querySelectorAll('[data-pick]').forEach((el) => {
-    el.onchange = () => {
-      const pick = wizardPicks[el.dataset.pick][el.dataset.key] || { add: false, monitor: false };
-      pick[el.dataset.field] = el.checked;
-      if (el.dataset.field === 'monitor' && el.checked) pick.add = true;
-      wizardPicks[el.dataset.pick][el.dataset.key] = pick;
-    };
+  view.querySelectorAll('[data-pick-table]').forEach((table) => {
+    table.querySelectorAll('[data-pick]').forEach((el) => {
+      el.onchange = () => {
+        setWizardPick(el, el.checked);
+        syncPickTable(table);
+      };
+    });
+    table.querySelectorAll('[data-pick-all]').forEach((btn) => {
+      btn.onclick = () => {
+        const available = [...table.querySelectorAll(`[data-pick][data-field="${btn.dataset.pickAll}"]:not(:disabled)`)];
+        const next = !available.every((el) => el.checked);
+        available.forEach((el) => setWizardPick(el, next));
+        syncPickTable(table);
+      };
+    });
+    syncPickTable(table);
   });
 }
 
@@ -1012,9 +1055,9 @@ async function renderLibrarySetup() {
         <div class="stat"><strong>${esc((wizardScan.series || []).length)}</strong><span>Series</span></div>
       </div>
       <h2>Authors</h2>
-      ${(wizardScan.authors || []).map((item, i) => pickCard('authors', item, i)).join('') || '<p class="muted">No authors found. Add files to the library folder and scan again, or finish setup.</p>'}
+      ${pickTable('authors', wizardScan.authors) || '<p class="muted">No authors found. Add files to the library folder and scan again, or finish setup.</p>'}
       <h2>Series</h2>
-      ${(wizardScan.series || []).map((item, i) => pickCard('series', item, i)).join('') || '<p class="muted">No series found. Series appear when folder metadata or the catalog lists them.</p>'}
+      ${pickTable('series', wizardScan.series) || '<p class="muted">No series found. Series appear when folder metadata or the catalog lists them.</p>'}
       <div class="panel">
         <h2>Add another author or series you already own</h2>
         <form class="search" id="setup-search"><input id="setup-q" type="search" placeholder="Search authors or series"></form>

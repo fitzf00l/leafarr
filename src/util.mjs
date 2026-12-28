@@ -140,31 +140,6 @@ export async function fetchText(url, opts = {}, timeout = 20000) {
   return r.text();
 }
 
-// Catalog work started inside background() yields to interactive requests.
-const lane = new AsyncLocalStorage();
-export const background = (fn) => lane.run({ background: true }, fn);
-const lowPriority = (l) => !!l && l.background && (!l.parent || lowPriority(l.parent));
-export const isBackground = () => lowPriority(lane.getStore());
-export const currentLane = () => lane.getStore() || null;
-export const laneIsBackground = lowPriority;
-
-// A serial queue that always runs waiting interactive work before background work.
-export function priorityQueue() {
-  const waiting = [];
-  let busy = false;
-  const next = () => {
-    if (busy || !waiting.length) return;
-    const i = waiting.findIndex((job) => !lowPriority(job.lane));
-    const [job] = waiting.splice(i < 0 ? 0 : i, 1);
-    busy = true;
-    Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { busy = false; next(); });
-  };
-  return (fn) => new Promise((resolve, reject) => {
-    waiting.push({ fn, resolve, reject, lane: currentLane() });
-    next();
-  });
-}
-
 const cacheMap = new Map();
 const pending = new Map();
 let cacheWrites = 0;
@@ -172,17 +147,93 @@ const sweepCache = () => {
   const now = Date.now();
   for (const [k, v] of cacheMap) if (v.until <= now) cacheMap.delete(k);
 };
+// Catalog work started inside background() queues behind interactive requests.
+const lane = new AsyncLocalStorage();
+export function background(fn, { signal } = {}) {
+  const parent = lane.getStore();
+  const ctx = { background: true, signal: signal || parent?.signal, promoted: false, parent };
+  return lane.run(ctx, fn);
+}
+export function laneOf() { return lane.getStore() || null; }
+export function isBackground(ctx = lane.getStore()) {
+  if (!ctx?.background) return false;
+  for (let c = ctx; c; c = c.parent) if (c.promoted) return false;
+  return true;
+}
+export function promote(ctx) {
+  if (!ctx) return;
+  ctx.promoted = true;
+  for (const wake of wakers) wake();
+}
+const wakers = new Set();
+export function onPromote(fn) { wakers.add(fn); }
+export function cancelled() {
+  return Object.assign(new Error('cancelled'), { code: 'cancelled' });
+}
+
+// A queue with an interactive lane and a background lane.
+export function priorityQueue({ concurrency = 1, gap = 0 } = {}) {
+  const waiting = [];
+  let active = 0;
+  let lastStart = 0;
+  let timer = null;
+  const next = () => {
+    if (active >= concurrency || !waiting.length) return;
+    let i = waiting.findIndex((job) => !isBackground(job.ctx));
+    if (i < 0) {
+      const wait = lastStart + gap - Date.now();
+      if (wait > 0) {
+        if (!timer) timer = setTimeout(() => { timer = null; next(); }, wait);
+        return;
+      }
+      i = 0;
+    }
+    const [job] = waiting.splice(i, 1);
+    job.ctx?.signal?.removeEventListener('abort', job.abort);
+    if (job.ctx?.signal?.aborted && isBackground(job.ctx)) {
+      job.reject(cancelled());
+      next();
+      return;
+    }
+    active += 1;
+    lastStart = Date.now();
+    Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { active -= 1; next(); });
+    next();
+  };
+  onPromote(next);
+  return (fn) => new Promise((resolve, reject) => {
+    const ctx = lane.getStore() || null;
+    const job = { fn, resolve, reject, ctx };
+    waiting.push(job);
+    if (ctx?.signal) {
+      if (ctx.signal.aborted && isBackground(ctx)) {
+        waiting.pop();
+        reject(cancelled());
+        return;
+      }
+      job.abort = () => {
+        const i = waiting.indexOf(job);
+        if (i >= 0 && isBackground(ctx)) { waiting.splice(i, 1); reject(cancelled()); }
+      };
+      ctx.signal.addEventListener('abort', job.abort, { once: true });
+    }
+    next();
+  });
+}
+
 export async function cached(key, ttlMs, fn) {
   const hit = cacheMap.get(key);
   if (hit && hit.until > Date.now()) return hit.value;
   if (hit) cacheMap.delete(key);
   const running = pending.get(key);
   if (running) {
-    if (!isBackground()) running.lane.background = false;
-    return running.promise;
+    if (isBackground()) return running;
+    promote(running.ctx);
+    return running.catch((e) => (e?.code === 'cancelled' ? cached(key, ttlMs, fn) : Promise.reject(e)));
   }
-  const own = { background: isBackground(), parent: currentLane() };
-  const promise = lane.run(own, async () => {
+  const outer = lane.getStore();
+  const ctx = outer ? { background: true, signal: outer.signal, promoted: false, parent: outer } : null;
+  const p = lane.run(ctx, async () => {
     try {
       const value = await fn();
       if (++cacheWrites % 100 === 0) sweepCache();
@@ -192,8 +243,9 @@ export async function cached(key, ttlMs, fn) {
       pending.delete(key);
     }
   });
-  pending.set(key, { promise, lane: own });
-  return promise;
+  p.ctx = ctx;
+  pending.set(key, p);
+  return p;
 }
 export const uncache = (prefix) => { for (const k of cacheMap.keys()) if (k.startsWith(prefix)) cacheMap.delete(k); };
 export const randomId = (bytes = 6) => crypto.randomBytes(bytes).toString('hex');

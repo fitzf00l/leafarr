@@ -224,7 +224,7 @@ export async function pollWatches() {
     if (!user || !can(user, 'request')) continue;
     try {
       const seriesWatch = watch.kind === 'series' || !!watch.seriesId;
-      const books = seriesWatch ? await seriesBooks(watch.seriesId, { limit: 80 }) : await authorBooks(watch.authorId, { limit: 200 });
+      const books = await background(() => (seriesWatch ? seriesBooks(watch.seriesId, { limit: 80 }) : authorBooks(watch.authorId, { limit: 200 })));
       const known = new Set(watch.knownBookIds || []);
       const fresh = books.filter((b) => !known.has(b.id));
       if (fresh.length) {
@@ -507,7 +507,7 @@ export async function poll() {
     }
   }
   if (state.watches.some((w) => Date.now() - (w.lastCheck || 0) > 30 * 60e3)) {
-    background(pollWatches).catch((e) => logWarn('Author watches:', e.message));
+    pollWatches().catch((e) => logWarn('Author watches:', e.message));
   }
   const retryH = Number(state.settings.general.retryHours) || 0;
   if (retryH > 0) {

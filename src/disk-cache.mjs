@@ -1,19 +1,33 @@
-// Disposable JSON caches in DATA_DIR/cache that survive restarts
+// Disposable caches kept in DATA_DIR/cache so they survive restarts
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR } from './store.mjs';
-import { background, logWarn } from './util.mjs';
+import { background, isBackground, laneOf, logWarn, promote } from './util.mjs';
 
-const DIR = path.join(DATA_DIR, 'cache');
 const caches = new Set();
 
-export function diskCache(name, { maxEntries = 5000 } = {}) {
-  const file = path.join(DIR, `${name}.json`);
-  const entries = new Map();
-  const running = new Map();
+export function diskCache(name, { max = 5000 } = {}) {
+  const file = path.join(DATA_DIR, 'cache', `${name}.json`);
+  let entries = new Map();
+  let loading = null;
   let timer = null;
-  let chain = Promise.resolve();
   let dirty = false;
+  let chain = Promise.resolve();
+  const inflight = new Map();
+  const failed = new Map();
+
+  const load = () => {
+    loading ||= (async () => {
+      try {
+        const data = JSON.parse(await fs.readFile(file, 'utf8'));
+        if (data?.version !== 1 || !data.entries || typeof data.entries !== 'object') return;
+        const stored = new Map(Object.entries(data.entries).filter(([, e]) => e && typeof e.at === 'number'));
+        for (const [k, v] of entries) stored.set(k, v);
+        entries = stored;
+      } catch { /* missing or corrupt caches start empty */ }
+    })();
+    return loading;
+  };
 
   const write = () => {
     clearTimeout(timer);
@@ -21,63 +35,70 @@ export function diskCache(name, { maxEntries = 5000 } = {}) {
     if (!dirty) return chain;
     dirty = false;
     chain = chain.then(async () => {
-      await fs.mkdir(DIR, { recursive: true });
-      const body = JSON.stringify({ version: 1, entries: Object.fromEntries(entries) });
-      await fs.writeFile(file + '.tmp', body, { mode: 0o600 });
-      await fs.rename(file + '.tmp', file);
+      await load();
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify({ version: 1, entries: Object.fromEntries(entries) }), { mode: 0o600 });
+      await fs.rename(tmp, file);
     }).catch((e) => logWarn(`Saving cache ${name} failed:`, e.message));
     return chain;
   };
-  const touch = () => {
-    dirty = true;
-    if (!timer) {
-      timer = setTimeout(write, 2000);
-      timer.unref();
-    }
-  };
 
   const cache = {
-    async load() {
-      try {
-        const data = JSON.parse(await fs.readFile(file, 'utf8'));
-        if (data?.version !== 1 || !data.entries) return;
-        for (const [k, v] of Object.entries(data.entries)) {
-          if (v && typeof v.at === 'number' && !entries.has(k)) entries.set(k, v);
-        }
-      } catch (e) {
-        if (e.code !== 'ENOENT') logWarn(`Ignoring cache ${name}:`, e.message);
+    load,
+    flush: write,
+    get: (key) => entries.get(key) || null,
+    entries: () => entries.entries(),
+    set(key, value, at = Date.now()) {
+      entries.delete(key);
+      entries.set(key, { at, value });
+      while (entries.size > max) entries.delete(entries.keys().next().value);
+      dirty = true;
+      if (!timer) {
+        timer = setTimeout(write, 2000);
+        timer.unref?.();
       }
     },
-    get: (key) => entries.get(key) || null,
-    set(key, value) {
-      const entry = { at: Date.now(), value };
-      entries.delete(key);
-      entries.set(key, entry);
-      while (entries.size > maxEntries) entries.delete(entries.keys().next().value);
-      touch();
-      return entry;
+    // Fill one key once; an interactive caller promotes a background fill.
+    fill(key, fn) {
+      const running = inflight.get(key);
+      if (running) {
+        if (isBackground()) return running.promise;
+        promote(running.ctx);
+        return running.promise.catch((e) => (e?.code === 'cancelled' ? cache.fill(key, fn) : Promise.reject(e)));
+      }
+      const outer = laneOf();
+      const job = { ctx: null };
+      const run = async () => {
+        job.ctx = laneOf();
+        try {
+          const value = await Promise.resolve().then(fn);
+          cache.set(key, value);
+          return value;
+        } finally {
+          inflight.delete(key);
+        }
+      };
+      job.promise = outer ? background(run) : run();
+      inflight.set(key, job);
+      return job.promise;
     },
-    delete(key) { if (entries.delete(key)) touch(); },
-    keys: () => [...entries.keys()],
-    values: () => [...entries.values()],
-    // Fetch and store a fresh value. Concurrent refreshes of one key share the work.
     refresh(key, fn) {
-      if (running.has(key)) return running.get(key);
-      const p = (async () => {
-        try { return cache.set(key, await fn()); } finally { running.delete(key); }
-      })();
-      running.set(key, p);
-      return p;
+      const running = inflight.get(key);
+      if (running) return running.promise.catch(() => null);
+      if (Date.now() - (failed.get(key) || 0) < 5 * 60e3) return Promise.resolve(null);
+      return background(() => cache.fill(key, fn)).then((value) => {
+        failed.delete(key);
+        return value;
+      }, (e) => {
+        failed.set(key, Date.now());
+        if (e?.code !== 'cancelled') logWarn(`Refreshing ${name} failed:`, e.code || e.message);
+        return null;
+      });
     },
-    refreshLater(key, fn) {
-      if (running.has(key)) return;
-      background(() => cache.refresh(key, fn)).catch((e) => logWarn(`Refreshing ${name}:`, e.code || e.message));
-    },
-    flush: write,
   };
   caches.add(cache);
   return cache;
 }
 
-export const loadCaches = () => Promise.all([...caches].map((c) => c.load()));
-export const flushCaches = () => Promise.all([...caches].map((c) => c.flush()));
+export const flushDiskCaches = () => Promise.allSettled([...caches].map((c) => c.flush()));

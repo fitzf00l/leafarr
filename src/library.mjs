@@ -1,5 +1,5 @@
 // Scan the ebook and audiobook folders, match authors and series, and record titles the user already owns
-import { catalogKey, getAuthor, getSeries, hasSeriesCatalog, lookupBatchSize, lookupMany, validAuthorId, validSeriesId } from './catalog.mjs';
+import { canMatchSeries, catalogId, getAuthor, getSeries, lookupBatchSize, lookupMany, validAuthorId, validSeriesId } from './catalog.mjs';
 import { diskCache } from './disk-cache.mjs';
 import { libraryIndex, peekLibraryIndex, refreshLibraryIndex } from './library-index.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, save, state } from './store.mjs';
@@ -38,9 +38,9 @@ function namesClose(a, b) {
   return shorter.every((token) => longer.includes(token)) && longer.length - shorter.length <= 1;
 }
 
-const matches = diskCache('matches', { maxEntries: 20000 });
+const matches = diskCache('matches', { max: 20000 });
 const DAY = 24 * 3600e3;
-const matchKey = (kind, ...parts) => `${catalogKey()}:${kind}:${parts.map((x) => norm(x)).join('|')}`;
+const matchKey = (kind, ...parts) => `${catalogId()}:${kind}:${parts.map((x) => norm(x)).join('|')}`;
 const matchFresh = (entry) => Date.now() - entry.at < (entry.value ? 30 * DAY : 7 * DAY);
 
 const authorMatch = (hit) => (hit ? { foreignId: hit.foreignId || hit.id || '', name: hit.name || '', image: hit.image || '' } : null);
@@ -76,28 +76,18 @@ const known = (kind, item) => matches.get(LOOKUPS[kind].key(item));
 async function lookup(kind, items) {
   const spec = LOOKUPS[kind];
   const results = await lookupMany(kind, items.map(spec.query));
-  return items.map((item, i) => matches.set(spec.key(item), spec.pick(item, results[i] || [])).value);
-}
-
-const refreshing = new Set();
-function refreshStaleMatches(kind, items) {
-  if (refreshing.has(kind)) return;
-  const stale = items.filter((item) => { const e = known(kind, item); return e && !matchFresh(e); }).slice(0, LOOKUP_LIMIT);
-  if (!stale.length) return;
-  refreshing.add(kind);
-  background(async () => {
-    const size = lookupBatchSize();
-    for (let i = 0; i < stale.length; i += size) await lookup(kind, stale.slice(i, i + size));
-  }).catch((e) => logWarn(`Library ${kind} refresh:`, e.code || e.message)).finally(() => refreshing.delete(kind));
+  return items.map((item, i) => {
+    const value = spec.pick(item, results[i] || []);
+    matches.set(spec.key(item), value);
+    return value;
+  });
 }
 
 function matchesById(kind) {
-  const prefix = `${catalogKey()}:${kind}:`;
+  const prefix = `${catalogId()}:${kind}:`;
   const out = new Map();
-  for (const key of matches.keys()) {
-    if (!key.startsWith(prefix)) continue;
-    const v = matches.get(key).value;
-    if (v) out.set(v.foreignId || v.id, v);
+  for (const [key, hit] of matches.entries()) {
+    if (key.startsWith(prefix) && hit.value) out.set(hit.value.foreignId || hit.value.id, hit.value);
   }
   return out;
 }
@@ -255,105 +245,136 @@ function scanResult(index, grouped, useMatches, titles = []) {
 
 const matchable = (group) => group.name && group.name !== 'Unknown';
 
-async function runLookups(kind, items, cap, job) {
-  const pending = items.filter((item) => !known(kind, item)).slice(0, cap);
-  job.total += pending.length;
-  const size = lookupBatchSize();
-  for (let i = 0; i < pending.length; i += size) {
-    if (job.state !== 'running') return;
-    const batch = pending.slice(i, i + size);
-    await lookup(kind, batch);
-    job.done += batch.length;
+function pendingLookups(kind, items, cap) {
+  const missing = [];
+  const stale = [];
+  for (const item of items) {
+    const hit = known(kind, item);
+    if (!hit) missing.push(item);
+    else if (!matchFresh(hit)) stale.push(item);
   }
-  refreshStaleMatches(kind, items);
+  return [...missing, ...stale].slice(0, cap);
 }
+
+async function runLookups(kind, todo, job) {
+  const size = lookupBatchSize();
+  for (let i = 0; i < todo.length; i += size) {
+    if (job.matching.state !== 'running') return;
+    const batch = todo.slice(i, i + size);
+    await lookup(kind, batch);
+    job.matching.done += batch.length;
+    job.matching.revision += 1;
+  }
+}
+
+function planJob(job, index) {
+  job.index = index;
+  job.grouped = groupItems(index.items);
+  job.titles = titleCandidates(job.grouped.authors);
+  job.authors = pendingLookups('author', job.grouped.authors.filter(matchable).sort((a, b) => a.name.localeCompare(b.name)), AUTHOR_LIMIT);
+  job.titleTodo = pendingLookups('title', job.titles, LOOKUP_LIMIT);
+  job.matching.total = job.authors.length + job.titleTodo.length + seriesTodo(job).length;
+}
+
+const seriesTodo = (job) => (canMatchSeries()
+  ? pendingLookups('series', seriesGroups(job.grouped, job.titles).filter((g) => !g.seriesId), LOOKUP_LIMIT)
+  : []);
 
 async function matchGroups(job) {
-  const authors = job.grouped.authors.filter(matchable).sort((a, b) => a.name.localeCompare(b.name));
-  const titles = job.titles;
-  const seriesLeft = () => (hasSeriesCatalog() ? seriesGroups(job.grouped, titles).filter((g) => !g.seriesId) : []);
-  // Estimate the total up front so progress does not jump backwards.
-  const count = (kind, list, cap) => Math.min(cap, list.filter((x) => !known(kind, x)).length);
-  job.estimate = count('author', authors, AUTHOR_LIMIT) + count('title', titles, LOOKUP_LIMIT) + count('series', seriesLeft(), LOOKUP_LIMIT);
+  const m = job.matching;
   try {
-    await runLookups('author', authors, AUTHOR_LIMIT, job);
-    if (job.state === 'running') await runLookups('title', titles, LOOKUP_LIMIT, job);
-    if (job.state === 'running') await runLookups('series', seriesLeft(), LOOKUP_LIMIT, job);
-    if (job.state === 'running') job.state = 'done';
+    await runLookups('author', job.authors, job);
+    await runLookups('title', job.titleTodo, job);
+    if (m.state === 'running') {
+      const series = seriesTodo(job);
+      m.total = m.done + series.length;
+      await runLookups('series', series, job);
+    }
   } catch (e) {
-    logWarn('Library match:', e.code || e.message);
-    if (job.state === 'running') {
-      job.state = 'done';
-      job.error = e.code || e.message;
+    if (e.code !== 'cancelled' && m.state === 'running') {
+      logWarn('Library match:', e.code || e.message);
+      m.error = e.code || e.message;
     }
   }
+  if (m.state === 'running') m.state = 'done';
+  m.revision += 1;
 }
+
+const idle = () => ({ state: 'idle', revision: 0, done: 0, total: 0, error: null });
 
 function newJob(index) {
-  const grouped = groupItems(index.items);
-  return { index, grouped, titles: titleCandidates(grouped.authors), state: 'running', revision: 0, done: 0, total: 0, estimate: 0, error: null };
+  const current = { matching: { ...idle(), state: 'running' }, controller: new AbortController() };
+  planJob(current, index);
+  return current;
 }
 
-function jobResult(job) {
-  const total = Math.max(job.total, job.state === 'running' ? job.estimate : 0);
-  const result = scanResult(job.index, job.grouped, true, job.titles);
+function jobView(current = job) {
+  if (!current) return { matching: idle() };
+  const result = scanResult(current.index, current.grouped, true, current.titles);
   for (const row of [...result.authors, ...result.series]) delete row.books;
-  return {
-    ...result,
-    matching: { state: job.state, revision: job.revision, done: job.done, total, error: job.error },
-  };
+  return { ...result, matching: { ...current.matching } };
 }
 
 export async function scanLibrary({ matchCatalog = true } = {}) {
-  const index = await refreshLibraryIndex();
-  if (!matchCatalog) return scanResult(index, groupItems(index.items), false);
-  const job = newJob(index);
-  await matchGroups(job);
-  return jobResult(job);
+  const [index] = await Promise.all([refreshLibraryIndex(), matches.load()]);
+  if (!matchCatalog) return { ...scanResult(index, groupItems(index.items), false), matching: idle() };
+  const current = newJob(index);
+  await matchGroups(current);
+  return jobView(current);
 }
 
-let scanJob = null;
+let job = null;
 let starting = null;
 
-export async function startScan() {
-  if (scanJob?.state === 'running') return jobResult(scanJob);
-  if (!starting) {
-    starting = (async () => {
-      const job = newJob(await libraryIndex());
-      scanJob = job;
-      background(async () => {
-        if (Date.now() - job.index.at > 30e3) {
-          const fresh = await refreshLibraryIndex().catch(() => job.index);
-          if (job.state !== 'running') return;
-          job.index = fresh;
-          job.revision += 1;
-          job.grouped = groupItems(fresh.items);
-          job.titles = titleCandidates(job.grouped.authors);
+export function startScan() {
+  if (job?.matching.state === 'running') return Promise.resolve(jobView());
+  starting ||= (async () => {
+    try {
+      const [index] = await Promise.all([libraryIndex(), matches.load()]);
+      const current = newJob(index);
+      job = current;
+      const stale = Date.now() - index.at > 30e3;
+      if (!current.matching.total && !stale) {
+        current.matching.state = 'done';
+        return jobView();
+      }
+      current.finished = background(async () => {
+        if (stale) {
+          const fresh = await refreshLibraryIndex();
+          if (current.controller.signal.aborted) return;
+          planJob(current, fresh);
+          current.matching.revision += 1;
         }
-        await matchGroups(job);
-      });
-      return job;
-    })().finally(() => { starting = null; });
+        await matchGroups(current);
+      }, { signal: current.controller.signal })
+        .catch((e) => Object.assign(current.matching, { state: 'done', error: e.code || 'library_scan_failed' }));
+      return jobView();
+    } finally {
+      starting = null;
+    }
+  })();
+  return starting;
+}
+
+export const scanProgress = () => jobView();
+
+export async function cancelScan() {
+  if (starting) await starting.catch(() => {});
+  if (job?.matching.state === 'running') {
+    job.matching.state = 'cancelled';
+    job.matching.revision += 1;
+    job.controller.abort();
   }
-  return jobResult(await starting);
+  return { matching: job ? { ...job.matching } : idle() };
 }
 
-export function scanProgress() {
-  if (!scanJob) return { matching: { state: 'idle', done: 0, total: 0, error: null } };
-  return jobResult(scanJob);
-}
+export const scanFinished = () => job?.finished || Promise.resolve();
 
-export function cancelScan() {
-  if (scanJob?.state === 'running') scanJob.state = 'cancelled';
-  return scanProgress();
-}
-
-// Saved wizard state and the cached counts. Never waits for a scan.
 export function libraryStatus() {
   return statusOf(peekLibraryIndex());
 }
 
-export async function libraryStatusReady() {
+export async function libraryCounts() {
   return statusOf(await libraryIndex());
 }
 
@@ -434,7 +455,7 @@ async function recordSeries(user, item, ctx) {
     }
     name = series?.name || name;
     author = series?.author || author;
-  } else if (name && hasSeriesCatalog()) {
+  } else if (name && canMatchSeries()) {
     const query = { name: item.folderName || name, author: item.folderAuthor ?? author };
     const entry = known('series', query);
     if (entry?.value) {
@@ -483,6 +504,7 @@ async function matchLater(list) {
 
 export async function addOwned(user, body = {}) {
   ensureLibraryState();
+  await matches.load();
   const addedAuthors = [];
   const addedSeries = [];
   const ctx = { authors: matchesById('author'), series: matchesById('series'), later: [] };

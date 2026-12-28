@@ -1,7 +1,7 @@
 // Catalog facade: Hardcover when configured, otherwise Open Library
 import crypto from 'node:crypto';
 import { state } from './store.mjs';
-import { cached, currentLane, fetchJson as fetchJsonNow, isBackground, laneIsBackground, langName, priorityQueue, stripHtml } from './util.mjs';
+import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } from './util.mjs';
 import * as hardcover from './hardcover.mjs';
 import { isComicBook } from './hardcover.mjs';
 
@@ -10,26 +10,9 @@ export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
 export const validSeriesId = (id) => /^HC\d+$/.test(String(id || ''));
 export const catalogName = () => (hardcover.hardcoverEnabled() ? 'Hardcover' : 'Open Library');
 
-export const catalogKey = () => {
-  if (!hardcover.hardcoverEnabled()) return 'ol';
-  const token = String(state.settings.hardcover.apiToken || '').trim();
-  return `hc-${crypto.createHash('sha256').update(token).digest('hex').slice(0, 12)}`;
-};
-
-// Open Library has no serial queue. Background lookups go one at a time and wait while interactive ones run.
-const backgroundQueue = priorityQueue();
-let interactive = 0;
-async function fetchJson(url, opts, timeout) {
-  if (isBackground()) {
-    const own = currentLane();
-    return backgroundQueue(async () => {
-      while (interactive > 0 && laneIsBackground(own)) await new Promise((ok) => setTimeout(ok, 100));
-      return fetchJsonNow(url, opts, timeout);
-    });
-  }
-  interactive += 1;
-  try { return await fetchJsonNow(url, opts, timeout); } finally { interactive -= 1; }
-}
+export const catalogId = () => (hardcover.hardcoverEnabled()
+  ? `hc-${crypto.createHash('sha256').update(String(state.settings.hardcover.apiToken).trim()).digest('hex').slice(0, 10)}`
+  : 'ol');
 
 const OL = 'https://openlibrary.org';
 const UA = { 'User-Agent': 'Leafarr/0.4 (book request manager; +https://openlibrary.org)' };
@@ -89,8 +72,14 @@ function fromSubjectWork(w) {
   };
 }
 
+const olBackground = priorityQueue({ gap: 300 });
+function olFetch(url) {
+  const run = () => fetchJson(url, { headers: UA }, 20000);
+  return isBackground() ? olBackground(run) : run();
+}
+
 async function ol(path) {
-  return fetchJson(`${OL}${path}`, { headers: UA }, 20000);
+  return olFetch(`${OL}${path}`);
 }
 
 export async function searchCatalog(q, { limit = 24 } = {}) {
@@ -102,7 +91,7 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
     const url = /^\d{9}[\dXx]$|^\d{13}$/.test(isbn)
       ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
       : `${OL}/search.json?q=${encodeURIComponent(query)}&limit=${limit}&fields=${SEARCH_FIELDS}`;
-    const d = await fetchJson(url, { headers: UA }, 20000);
+    const d = await olFetch(url);
     return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
   });
 }
@@ -114,7 +103,7 @@ export async function subjectBooks(subject, { limit = 18, offset = 0, row = fals
   const start = Math.max(0, Number(offset) || 0);
   return cached(`subject:${id}:${limit}:${start}`, 30 * 60e3, async () => {
     const q = `subject:${id.replace(/_/g, ' ')}`;
-    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`);
     const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
     if (items.length) return items;
     const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}&offset=${start}`);
@@ -133,9 +122,9 @@ export async function trendingBooks({ limit = 18 } = {}) {
   });
 }
 
-export function discoverRowList(genres) {
+export function discoverPlan(genres) {
   const hc = hardcover.hardcoverEnabled();
-  const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title, shelf: true })) : [];
+  const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title })) : [];
   rows.push({ id: 'trending', title: hc ? 'Trending this week' : 'Trending today' });
   for (const g of genres || []) {
     if (rows.some((r) => r.id === g)) continue;
@@ -145,9 +134,11 @@ export function discoverRowList(genres) {
   return rows;
 }
 
-export async function discoverRowItems(id, limit) {
+export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
+
+export async function discoverRow(id, limit) {
   if (id === 'trending') return trendingBooks({ limit });
-  if (hardcover.SHELVES.some((x) => x.id === id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit) : [];
+  if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit) : [];
   return subjectBooks(id, { limit, row: true });
 }
 
@@ -163,7 +154,7 @@ export async function lookupMany(kind, queries) {
   return out;
 }
 export const lookupBatchSize = () => (hardcover.hardcoverEnabled() ? 5 : 1);
-export const hasSeriesCatalog = () => hardcover.hardcoverEnabled();
+export const canMatchSeries = () => hardcover.hardcoverEnabled();
 
 export const ownedDiscoverBook = (book) =>
   book?.library?.ebook?.state === 'available' || book?.library?.audiobook?.state === 'available';
@@ -260,7 +251,7 @@ export async function searchAuthors(q, { limit = 12 } = {}) {
   const query = String(q || '').trim();
   if (!query) return [];
   return cached(`ol:authors:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
-    const d = await fetchJson(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`);
     return (d.docs || []).map((a) => ({
       foreignId: String(a.key || '').replace(/^\/authors\//, ''),
       name: a.name || 'Unknown',

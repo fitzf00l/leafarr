@@ -9,11 +9,12 @@ import { cleanTitle, firstAuthor, logWarn, norm } from './util.mjs';
 export const EBOOK_EXT = new Set(['.epub', '.azw3', '.azw', '.mobi', '.pdf', '.fb2', '.kepub']);
 export const AUDIO_EXT = new Set(['.m4b', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac']);
 const MAX_AGE = 5 * 60e3;
-const stored = diskCache('library-index', { maxEntries: 1 });
+const store = diskCache('library-index', { max: 1 });
 
 let current = null;
 let building = null;
-let queued = null;
+let again = false;
+let loaded = null;
 
 const template = () => state.settings?.library?.folderTemplate || '{author}/{title}';
 const storeKey = () => JSON.stringify([LIBRARY_DIR, AUDIOBOOK_DIR, template()]);
@@ -161,7 +162,7 @@ function lookupFor(items) {
   };
 }
 
-function build(files, at, key) {
+function buildIndex(files, at, key) {
   const tokens = templateTokens();
   const items = files.map((f) => itemOf(f, tokens));
   return {
@@ -177,21 +178,38 @@ function build(files, at, key) {
   };
 }
 
+async function collectItems() {
+  const books = await walk(LIBRARY_DIR);
+  const audio = path.resolve(AUDIOBOOK_DIR) === path.resolve(LIBRARY_DIR) ? [] : await walk(AUDIOBOOK_DIR);
+  return [
+    ...books.filter((f) => f.mediaType === 'ebook'),
+    ...audio.filter((f) => f.mediaType === 'ebook'),
+    ...audio.filter((f) => f.mediaType === 'audiobook'),
+    ...books.filter((f) => f.mediaType === 'audiobook'),
+  ];
+}
+
+function restore() {
+  loaded ||= (async () => {
+    await store.load();
+    const key = storeKey();
+    const saved = store.get(key);
+    if (!current && Array.isArray(saved?.value)) current = buildIndex(saved.value, 0, key);
+  })();
+  return loaded;
+}
+
 function rebuild() {
   if (building) return building;
   building = (async () => {
     try {
-      const key = storeKey();
-      const books = await walk(LIBRARY_DIR);
-      const audio = path.resolve(AUDIOBOOK_DIR) === path.resolve(LIBRARY_DIR) ? [] : await walk(AUDIOBOOK_DIR);
-      const files = [
-        ...books.filter((f) => f.mediaType === 'ebook'),
-        ...audio.filter((f) => f.mediaType === 'ebook'),
-        ...audio.filter((f) => f.mediaType === 'audiobook'),
-        ...books.filter((f) => f.mediaType === 'audiobook'),
-      ];
-      const entry = stored.set(key, files);
-      current = build(files, entry.at, key);
+      do {
+        again = false;
+        const key = storeKey();
+        const items = await collectItems();
+        current = buildIndex(items, Date.now(), key);
+        store.set(key, items);
+      } while (again);
       return current;
     } finally {
       building = null;
@@ -200,31 +218,28 @@ function rebuild() {
   return building;
 }
 
-const rebuildLater = () => { rebuild().catch((e) => logWarn('Library index:', e.message)); };
+function rebuildLater() {
+  rebuild().catch((e) => logWarn('Library index:', e.message));
+}
 
-// The index as it is now, or null before the first build finishes.
 export function peekLibraryIndex() {
-  if (!current) {
-    const key = storeKey();
-    const saved = stored.get(key);
-    if (saved && Array.isArray(saved.value)) {
-      current = build(saved.value, saved.at, key);
-      rebuildLater();
-    }
-  }
-  if (!current || current.key !== storeKey() || Date.now() - current.at > MAX_AGE) rebuildLater();
+  if (current && current.key !== storeKey()) current = null;
+  if (!current || Date.now() - current.at > MAX_AGE) rebuildLater();
   return current;
 }
 
 export async function libraryIndex() {
+  await restore();
   return peekLibraryIndex() || rebuild();
 }
 
-// Rebuild now. A build already running may have started before the change, so run one more after it.
-export function refreshLibraryIndex() {
-  if (!building) return rebuild();
-  if (!queued) {
-    queued = building.catch(() => {}).then(() => { queued = null; return rebuild(); });
-  }
-  return queued;
+export async function refreshLibraryIndex() {
+  await restore();
+  if (building) again = true;
+  return rebuild();
+}
+
+export async function startLibraryIndex() {
+  await restore();
+  rebuildLater();
 }

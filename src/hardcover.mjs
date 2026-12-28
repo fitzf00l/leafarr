@@ -1,6 +1,6 @@
 // Hardcover GraphQL catalog: search, discover rows, shelves, book and edition details
 import { state } from './store.mjs';
-import { cached, langName, priorityQueue, stripHtml, UserError } from './util.mjs';
+import { cached, cancelled, isBackground, laneOf, langName, priorityQueue, stripHtml, UserError } from './util.mjs';
 
 const API = 'https://api.hardcover.app/v1/graphql';
 const UA = 'Leafarr/0.4 (book request manager)';
@@ -136,7 +136,8 @@ function keepCatalogBook(book, comicContext) {
 
 const keepBook = (book) => book && !isComicBook(book);
 
-const enqueue = priorityQueue();
+const enqueue = priorityQueue({ gap: Number(process.env.HARDCOVER_BACKGROUND_GAP ?? 250) });
+let cooldownUntil = 0;
 
 export const hardcoverEnabled = (conf = state.settings?.hardcover) =>
   !!conf && conf.enabled !== false && !!String(conf.apiToken || '').trim();
@@ -149,7 +150,12 @@ const tokenOf = (conf = state.settings?.hardcover) => {
 async function gql(query, variables = {}, conf = state.settings?.hardcover) {
   const token = tokenOf(conf);
   if (!token) throw new UserError('hardcover_not_configured');
+  const ctx = laneOf();
   return enqueue(async () => {
+    if (isBackground(ctx)) {
+      if (ctx.signal?.aborted) throw cancelled();
+      if (Date.now() < cooldownUntil) throw new UserError('hardcover_rate_limited');
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       let r;
       try {
@@ -167,6 +173,10 @@ async function gql(query, variables = {}, conf = state.settings?.hardcover) {
         throw new UserError('hardcover_unreachable');
       }
       if (r.status === 429) {
+        if (isBackground(ctx)) {
+          cooldownUntil = Date.now() + 60e3;
+          throw new UserError('hardcover_rate_limited');
+        }
         const wait = Math.min(8, Number(r.headers.get('retry-after')) || 1 + attempt);
         await new Promise((ok) => setTimeout(ok, wait * 1000));
         continue;

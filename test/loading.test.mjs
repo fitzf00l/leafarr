@@ -10,6 +10,7 @@ process.env.LIBRARY_DIR = path.join(root, 'library');
 process.env.AUDIOBOOK_DIR = path.join(root, 'audiobooks');
 process.env.HARDCOVER_API_TOKEN = 'test-token';
 process.env.DISCOVER_GENRES = 'fantasy';
+process.env.HARDCOVER_BACKGROUND_GAP = '0';
 
 const calls = [];
 let delay = 0;
@@ -39,7 +40,7 @@ globalThis.fetch = async (_url, opts) => {
 const { loadState, state } = await import('../src/store.mjs');
 await loadState();
 const { background, cached, priorityQueue } = await import('../src/util.mjs');
-const { diskCache, flushCaches } = await import('../src/disk-cache.mjs');
+const { diskCache, flushDiskCaches } = await import('../src/disk-cache.mjs');
 const index = await import('../src/library-index.mjs');
 const library = await import('../src/library.mjs');
 const discover = await import('../src/discover.mjs');
@@ -71,7 +72,8 @@ test('joining a background cache fill promotes it', async () => {
 test('disk cache survives a reload and keeps the old value when a refresh fails', async () => {
   const a = diskCache('sample');
   a.set('k', [1, 2]);
-  await assert.rejects(a.refresh('k', async () => { throw new Error('down'); }));
+  assert.equal(await a.refresh('k', async () => { throw new Error('down'); }), null);
+  assert.deepEqual(a.get('k').value, [1, 2]);
   await a.flush();
   const b = diskCache('sample');
   await b.load();
@@ -105,29 +107,26 @@ test('status does not wait for the library index, and the index is shared', asyn
 
 test('Discover fetches only the shown items and reuses stored rows', async () => {
   calls.length = 0;
-  const rows = discover.storedDiscoverRows();
+  const rows = await discover.discoverRowList();
   assert.ok(rows.every((r) => r.items === null));
-  const row = await discover.discoverRow('fantasy');
+  const row = await discover.discoverOne('fantasy');
   assert.equal(row.items.length, 36);
   assert.equal(calls.length, 1);
   assert.ok(calls[0].variables.n <= 48);
   assert.ok(!calls[0].query.includes('description'));
-  await discover.discoverRow('trending');
+  await discover.discoverOne('trending');
   assert.ok(calls.at(-1).variables.ids.length <= 48);
   calls.length = 0;
-  assert.equal(discover.storedDiscoverRows().find((r) => r.id === 'fantasy').items.length, 36);
-  await discover.discoverRow('fantasy');
+  assert.equal((await discover.discoverRowList()).find((r) => r.id === 'fantasy').items.length, 36);
+  await discover.discoverOne('fantasy');
   assert.equal(calls.length, 0);
-  await flushCaches();
+  await flushDiskCaches();
   const saved = await fs.readFile(path.join(process.env.DATA_DIR, 'cache', 'discover.json'), 'utf8');
   assert.ok(saved.includes('fantasy'));
   assert.ok(!saved.includes('test-token'));
 });
 
-const settle = async () => {
-  for (let i = 0; i < 200 && library.scanProgress().matching.state === 'running'; i++) await new Promise((ok) => setTimeout(ok, 10));
-  return library.scanProgress();
-};
+const settle = async () => { await library.scanFinished(); return library.scanProgress(); };
 
 test('wizard scan returns folders first, matches in the background, and reuses matches', async () => {
   calls.length = 0;
@@ -166,9 +165,9 @@ test('wizard matching can be cancelled', async () => {
   calls.length = 0;
   delay = 30;
   await library.startScan();
-  const stopped = library.cancelScan();
+  const stopped = await library.cancelScan();
   assert.equal(stopped.matching.state, 'cancelled');
-  await new Promise((ok) => setTimeout(ok, 120));
+  await library.scanFinished();
   delay = 0;
   assert.ok(calls.length <= 1);
   assert.equal(library.scanProgress().matching.state, 'cancelled');

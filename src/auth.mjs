@@ -52,9 +52,13 @@ function parseCookies(req) {
 }
 const hash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-function cookieHeader(req, token, maxAgeSec) {
+const rememberRequested = (value) => value === true || value === 1 || value === 'true' || value === 'on' || value === '1';
+const sessionRemembered = (s) => s?.remember !== false;
+
+function cookieHeader(req, token, { remember = true, clear = false } = {}) {
   const secure = isHttps(req);
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure ? '; Secure' : ''}`;
+  const persist = clear ? '; Max-Age=0' : remember ? `; Max-Age=${SESSION_DAYS * 86400}` : '';
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax${persist}${secure ? '; Secure' : ''}`;
 }
 
 export function sessionUser(req, res) {
@@ -67,7 +71,7 @@ export function sessionUser(req, res) {
   if (s.expires - Date.now() < (SESSION_DAYS - 1) * 864e5) {
     s.expires = Date.now() + SESSION_DAYS * 864e5;
     save.sessions();
-    res?.setHeader('Set-Cookie', cookieHeader(req, token, SESSION_DAYS * 86400));
+    res?.setHeader('Set-Cookie', cookieHeader(req, token, { remember: sessionRemembered(s) }));
   }
   return u;
 }
@@ -83,17 +87,18 @@ function noteFailure(ip) {
   else f.count++;
 }
 
-async function startSession(req, res, user) {
+async function startSession(req, res, user, remember = false) {
   const ip = clientIp(req);
   if (user.disabled) throw new UserError('login_disabled', {}, 403);
   user.lastLogin = new Date().toISOString();
   await save.users();
   const token = crypto.randomBytes(32).toString('hex');
-  state.sessions[hash(token)] = { userId: user.id, created: Date.now(), expires: Date.now() + SESSION_DAYS * 864e5 };
+  const keep = rememberRequested(remember);
+  state.sessions[hash(token)] = { userId: user.id, created: Date.now(), expires: Date.now() + SESSION_DAYS * 864e5, remember: keep };
   for (const [k, s] of Object.entries(state.sessions)) if (s.expires < Date.now()) delete state.sessions[k];
   await save.sessions();
   failures.delete(ip);
-  res.setHeader('Set-Cookie', cookieHeader(req, token, SESSION_DAYS * 86400));
+  res.setHeader('Set-Cookie', cookieHeader(req, token, { remember: keep }));
   return user;
 }
 
@@ -129,7 +134,7 @@ export async function createLocalUser({ username, password, role = 'user' }) {
   return user;
 }
 
-export async function login(req, res, { username, password }) {
+export async function login(req, res, { username, password, remember }) {
   const ip = clientIp(req);
   checkRate(ip);
   if (!username || !password) throw new UserError('login_failed', {}, 401);
@@ -138,13 +143,13 @@ export async function login(req, res, { username, password }) {
     noteFailure(ip);
     throw new UserError('login_failed', {}, 401);
   }
-  return startSession(req, res, user);
+  return startSession(req, res, user, remember);
 }
 
 export async function logout(req, res) {
   const token = parseCookies(req)[COOKIE];
   if (token) { delete state.sessions[hash(token)]; await save.sessions(); }
-  res.setHeader('Set-Cookie', cookieHeader(req, '', 0));
+  res.setHeader('Set-Cookie', cookieHeader(req, '', { clear: true }));
 }
 
 export async function endSessionsOf(userId) {

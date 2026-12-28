@@ -98,6 +98,12 @@ h2 { margin: 28px 0 12px; font-size: 22px; }
 .btn:disabled { opacity: .5; cursor: default; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
 
+.boot-loading { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; text-align: center; }
+.boot-loading .auth-brand { margin-bottom: 4px; }
+.row-loading { margin: 0 0 18px; }
+.match-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.match-progress .match-text { flex: 1 1 220px; }
+.match-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); }
 .auth-card {
   width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 20px;

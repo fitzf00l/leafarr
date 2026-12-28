@@ -13,7 +13,8 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 - Request an ebook, an audiobook, or both for the same title
 - Request every book in a series or by an author, and watch an author for new books
 - Authors tab for author search, series pages, and watches
-- Library setup wizard to scan existing folders and record authors and series you already own
+- Library setup wizard to scan existing folders and record authors and series you already own, with catalog matching in the background
+- Discover rows, catalog matches, and the library index are cached in `DATA_DIR/cache` and refreshed in the background
 - Pick language, format, publisher, and ISBN before requesting
 - Request with pending / downloading / available status
 - Admin approval, or auto-approve per user

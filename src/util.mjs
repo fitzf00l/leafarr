@@ -1,4 +1,5 @@
 // Shared helpers: logging, errors, text matching, cache, reverse-proxy awareness
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import pathMod from 'node:path';
@@ -139,6 +140,31 @@ export async function fetchText(url, opts = {}, timeout = 20000) {
   return r.text();
 }
 
+// Catalog work started inside background() yields to interactive requests.
+const lane = new AsyncLocalStorage();
+export const background = (fn) => lane.run({ background: true }, fn);
+const lowPriority = (l) => !!l && l.background && (!l.parent || lowPriority(l.parent));
+export const isBackground = () => lowPriority(lane.getStore());
+export const currentLane = () => lane.getStore() || null;
+export const laneIsBackground = lowPriority;
+
+// A serial queue that always runs waiting interactive work before background work.
+export function priorityQueue() {
+  const waiting = [];
+  let busy = false;
+  const next = () => {
+    if (busy || !waiting.length) return;
+    const i = waiting.findIndex((job) => !lowPriority(job.lane));
+    const [job] = waiting.splice(i < 0 ? 0 : i, 1);
+    busy = true;
+    Promise.resolve().then(job.fn).then(job.resolve, job.reject).finally(() => { busy = false; next(); });
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    waiting.push({ fn, resolve, reject, lane: currentLane() });
+    next();
+  });
+}
+
 const cacheMap = new Map();
 const pending = new Map();
 let cacheWrites = 0;
@@ -151,8 +177,12 @@ export async function cached(key, ttlMs, fn) {
   if (hit && hit.until > Date.now()) return hit.value;
   if (hit) cacheMap.delete(key);
   const running = pending.get(key);
-  if (running) return running;
-  const p = (async () => {
+  if (running) {
+    if (!isBackground()) running.lane.background = false;
+    return running.promise;
+  }
+  const own = { background: isBackground(), parent: currentLane() };
+  const promise = lane.run(own, async () => {
     try {
       const value = await fn();
       if (++cacheWrites % 100 === 0) sweepCache();
@@ -161,9 +191,9 @@ export async function cached(key, ttlMs, fn) {
     } finally {
       pending.delete(key);
     }
-  })();
-  pending.set(key, p);
-  return p;
+  });
+  pending.set(key, { promise, lane: own });
+  return promise;
 }
 export const uncache = (prefix) => { for (const k of cacheMap.keys()) if (k.startsWith(prefix)) cacheMap.delete(k); };
 export const randomId = (bytes = 6) => crypto.randomBytes(bytes).toString('hex');

@@ -1,6 +1,7 @@
 const view = document.getElementById('view');
 const authBox = document.getElementById('auth');
 const appBox = document.getElementById('app');
+const bootBox = document.getElementById('boot-loading');
 const ERRORS = {
   login_failed: 'Wrong username or password.',
   login_rate_limited: 'Too many sign-in attempts. Wait a few minutes.',
@@ -85,6 +86,7 @@ const badge = (st, progress) => {
 };
 
 function setChrome(on) {
+  bootBox.hidden = true;
   authBox.hidden = on;
   appBox.hidden = !on;
   document.getElementById('nav-users').hidden = status.user?.role !== 'admin';
@@ -154,7 +156,22 @@ function bindViewToggle(redraw) {
 
 async function refreshStatus() {
   status = await api('/api/status');
-  if (status.user) config = await api('/api/config').catch(() => ({}));
+  if (status.user) {
+    if (appBox.hidden) {
+      setChrome(true);
+      view.innerHTML = '<p class="muted">Loading…</p>';
+    }
+    config = await api('/api/config').catch(() => ({}));
+  }
+}
+
+let libraryWait = null;
+function loadLibraryCounts() {
+  if (!status.library?.indexing) return Promise.resolve();
+  libraryWait ||= api('/api/library').then((lib) => {
+    if (status.library) status.library = { ...status.library, ...lib, owned: undefined };
+  }).catch(() => {}).finally(() => { libraryWait = null; });
+  return libraryWait;
 }
 
 function authShell(title, subtitle, formHtml) {
@@ -242,8 +259,10 @@ function renderRegister() {
 }
 
 function rowsHtml(rows) {
-  return rows.map((r) => `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
-    ${booksBlock(r.items, 'row')}`).join('');
+  return rows.map((r) => (r.loading
+    ? `<div class="row-head"><h2>${esc(r.title)}</h2></div><p class="muted row-loading">Loading…</p>`
+    : `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
+    ${booksBlock(r.items, 'row')}`)).join('');
 }
 
 const ownedBook = (book) => book.library?.ebook?.state === 'available' || book.library?.audiobook?.state === 'available';
@@ -273,9 +292,9 @@ function bindSetupBanner() {
 
 function drawDiscover() {
   const limit = Number(config.rowItems) || 36;
-  const rows = discoverRowsCache.map((r) => ({
+  const rows = discoverRowsCache.filter((r) => r.loading || r.items?.length || (r.id === 'trending' && !r.error)).map((r) => ({
     ...r,
-    items: (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
+    items: r.loading ? [] : (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
   }));
   view.innerHTML = `${sessionStorage.getItem('leafarr.wizardSkip') === '1' ? '' : setupBanner()}<div class="filters">
     <button type="button" id="hide-owned" class="icon-btn${hideOwned ? ' active' : ''}" aria-pressed="${hideOwned ? 'true' : 'false'}" aria-label="Filter out books I already have" title="Filter out books I already have">
@@ -287,15 +306,63 @@ function drawDiscover() {
     hideOwned = !hideOwned;
     localStorage.setItem('leafarr.hideOwned', hideOwned ? '1' : '0');
     drawDiscover();
+    if (hideOwned) fillOwnedRows();
   };
   bindViewToggle(drawDiscover);
   bindSetupBanner();
 }
 
+let discoverRun = 0;
+let discoverOpen = false;
+let discoverQueue = Promise.resolve();
+const rowUrl = (id, wide) => `/api/discover/row?id=${encodeURIComponent(id)}${wide ? '&hideOwned=1' : ''}`;
+
+function loadDiscoverRows(run, ids, wide) {
+  const job = discoverQueue.then(async () => {
+    for (const id of ids) {
+      if (run !== discoverRun || !discoverOpen) return;
+      const before = discoverRowsCache.find((r) => r.id === id);
+      if (wide && (!hideOwned || before?.wide)) continue;
+      let row;
+      try { row = await api(rowUrl(id, wide)); } catch (err) {
+        if (err.code === 'unauthorized') throw err;
+        row = { id, items: [], error: err.message };
+      }
+      if (run !== discoverRun || !discoverOpen) return;
+      discoverRowsCache = discoverRowsCache.map((r) => {
+        if (r.id !== id) return r;
+        if (row.error && r.items?.length) return r;
+        return { ...r, ...row, loading: false, wide };
+      });
+      drawDiscover();
+    }
+  });
+  discoverQueue = job.catch(() => {});
+  return job;
+}
+
+async function fillOwnedRows() {
+  const limit = Number(config.rowItems) || 36;
+  const ids = discoverRowsCache
+    .filter((r) => !r.loading && !r.wide && r.items?.length >= limit && r.items.some(ownedBook))
+    .map((r) => r.id);
+  if (ids.length) await loadDiscoverRows(discoverRun, ids, true).catch(() => {});
+}
+
 async function renderDiscover() {
-  view.innerHTML = `<p class="muted">Loading catalog…</p>`;
-  discoverRowsCache = await api('/api/discover');
+  const run = ++discoverRun;
+  discoverOpen = true;
+  if (discoverRowsCache.length) drawDiscover();
+  else view.innerHTML = `<p class="muted">Loading catalog…</p>`;
+  const list = await api('/api/discover/rows');
+  if (run !== discoverRun || !discoverOpen) return;
+  discoverRowsCache = list.map((r) => (r.items ? r : { ...r, items: [], loading: true }));
   drawDiscover();
+  await loadDiscoverRows(run, list.filter((r) => !r.items).map((r) => r.id), false);
+  if (run !== discoverRun || !discoverOpen) return;
+  const failed = discoverRowsCache.find((r) => r.error);
+  if (failed && !discoverRowsCache.some((r) => r.items?.length)) throw new Error(failed.error);
+  if (hideOwned) await fillOwnedRows();
 }
 
 let listsCache = null;
@@ -362,7 +429,7 @@ function bulkButtons(kind) {
 }
 
 async function renderAuthors(q = '') {
-  const [watches, library] = await Promise.all([api('/api/watches'), api('/api/library').catch(() => ({ owned: { authors: [], series: [] } }))]);
+  const [watches, library] = await Promise.all([api('/api/watches'), api('/api/library?owned=1').catch(() => ({ owned: { authors: [], series: [] } }))]);
   const ownedAuthors = library.owned?.authors || [];
   const ownedSeries = library.owned?.series || [];
   view.innerHTML = `<h1>Authors</h1>
@@ -909,8 +976,115 @@ let wizardStep = 0;
 let wizardScan = null;
 let wizardPicks = { authors: {}, series: {} };
 
+let matchTimer = null;
+
 function wizardKey(kind, item, index) {
+  if (item.key) return `${kind}:${item.key}`;
   return item.id || `${kind}:${item.name}:${index}`;
+}
+
+const matching = () => wizardScan?.matching?.state === 'running';
+
+function mergeScan(next) {
+  if (!wizardScan || !next?.authors) {
+    if (wizardScan && next?.matching) wizardScan.matching = next.matching;
+    return;
+  }
+  for (const kind of ['authors', 'series']) {
+    const extra = (wizardScan[kind] || []).filter((x) => !x.key && !next[kind].some((y) => y.id && y.id === x.id));
+    next[kind] = [...next[kind], ...extra];
+  }
+  wizardScan = next;
+}
+
+function matchHtml() {
+  const m = wizardScan?.matching;
+  if (!m) return '';
+  const catalog = esc(config.catalog || 'the catalog');
+  if (m.state === 'running') {
+    return `<div class="panel match-progress" role="status">
+      <div class="match-text">Matching with ${catalog}…${m.total ? ` ${esc(m.done)} of ${esc(m.total)}` : ''}</div>
+      <button type="button" class="btn secondary" id="stop-matching">Stop matching</button>
+      <progress max="${esc(Math.max(1, m.total))}" value="${esc(m.done)}"></progress>
+    </div>`;
+  }
+  if (m.state === 'cancelled') {
+    return `<div class="panel match-progress" role="status">
+      <div class="match-text">Matching stopped at ${esc(m.done)} of ${esc(m.total)}. Finished matches are kept.</div>
+      <button type="button" class="btn secondary" id="resume-matching">Resume matching</button>
+    </div>`;
+  }
+  if (m.error) {
+    return `<div class="panel match-progress" role="status">
+      <div class="match-text err">Matching stopped: ${esc(ERRORS[m.error] || m.error)}</div>
+      <button type="button" class="btn secondary" id="resume-matching">Try again</button>
+    </div>`;
+  }
+  return '';
+}
+
+function bindMatch() {
+  const stop = document.getElementById('stop-matching');
+  if (stop) stop.onclick = async () => { stop.disabled = true; await stopMatching(); drawMatch(); };
+  const resume = document.getElementById('resume-matching');
+  if (resume) resume.onclick = async () => {
+    resume.disabled = true;
+    try { mergeScan(await api('/api/library/scan', { method: 'POST' })); drawMatch(); pollMatching(); }
+    catch (err) { resume.disabled = false; alert(err.message); }
+  };
+}
+
+function drawMatch() {
+  const box = document.getElementById('match-box');
+  if (!box || !wizardScan) return;
+  box.innerHTML = matchHtml();
+  bindMatch();
+  const tables = document.getElementById('wizard-tables');
+  if (tables) {
+    const focused = document.activeElement?.dataset?.key ? { ...document.activeElement.dataset } : null;
+    tables.innerHTML = wizardTablesHtml();
+    bindWizardPicks();
+    if (focused) [...tables.querySelectorAll('[data-pick]')].find((el) => el.dataset.key === focused.key && el.dataset.field === focused.field)?.focus({ preventScroll: true });
+  }
+}
+
+function pollMatching() {
+  clearTimeout(matchTimer);
+  if (!matching()) return;
+  matchTimer = setTimeout(async () => {
+    if (!matching()) return;
+    try {
+      const before = `${wizardScan.matching.done}:${wizardScan.matching.revision}`;
+      const next = await api('/api/library/scan/progress');
+      if (!matching()) return;
+      mergeScan(next);
+      if (`${next.matching.done}:${next.matching.revision}` !== before || next.matching.state !== 'running') drawMatch();
+    } catch { /* try again on the next tick */ }
+    pollMatching();
+  }, 1500);
+}
+
+async function stopMatching() {
+  clearTimeout(matchTimer);
+  if (!matching()) return;
+  wizardScan.matching = { ...wizardScan.matching, state: 'cancelled' };
+  try { mergeScan(await api('/api/library/scan', { method: 'DELETE' })); } catch { /* the server job ends on its own */ }
+}
+
+window.addEventListener('pagehide', () => {
+  if (matching()) fetch('/api/library/scan', { method: 'DELETE', keepalive: true, credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+});
+
+function wizardTablesHtml() {
+  return `<div class="stat-row">
+        <div class="stat"><strong>${esc(wizardScan.fileCount || 0)}</strong><span>Files found</span></div>
+        <div class="stat"><strong>${esc((wizardScan.authors || []).length)}</strong><span>Authors</span></div>
+        <div class="stat"><strong>${esc((wizardScan.series || []).length)}</strong><span>Series</span></div>
+      </div>
+      <h2>Authors</h2>
+      ${pickTable('authors', wizardScan.authors) || '<p class="muted">No authors found. Add files to the library folder and scan again, or finish setup.</p>'}
+      <h2>Series</h2>
+      ${pickTable('series', wizardScan.series) || '<p class="muted">No series found. Series appear when folder metadata or the catalog lists them.</p>'}`;
 }
 
 function wizardStepsHtml() {
@@ -920,7 +1094,8 @@ function wizardStepsHtml() {
 
 function pickRow(kind, item, index) {
   const key = wizardKey(kind, item, index);
-  const pick = wizardPicks[kind][key] || { add: !item.alreadyAdded, monitor: false };
+  const pick = wizardPicks[kind][key] || { add: !item.alreadyAdded, monitor: false, auto: true };
+  if (pick.auto) pick.add = !item.alreadyAdded;
   wizardPicks[kind][key] = pick;
   const sub = kind === 'authors'
     ? `${item.booksCount || 0} book${item.booksCount === 1 ? '' : 's'}${item.matched ? ' · matched in catalog' : ' · from folder name'}${item.alreadyAdded ? ' · already added' : ''}`
@@ -951,6 +1126,7 @@ function pickTable(kind, items) {
 
 function setWizardPick(el, checked) {
   const pick = wizardPicks[el.dataset.pick][el.dataset.key] || { add: false, monitor: false };
+  pick.auto = false;
   pick[el.dataset.field] = checked;
   if (el.dataset.field === 'monitor' && checked) pick.add = true;
   wizardPicks[el.dataset.pick][el.dataset.key] = pick;
@@ -994,8 +1170,9 @@ function bindWizardPicks() {
 function selectedWizardItems() {
   const take = (kind, list) => (list || []).map((item, index) => {
     const key = wizardKey(kind, item, index);
-    const pick = wizardPicks[kind][key] || {};
-    return { ...item, add: !!pick.add, monitor: !!pick.monitor };
+    const pick = wizardPicks[kind][key] || { add: !item.alreadyAdded, monitor: false };
+    const { books, ...rest } = item;
+    return { ...rest, add: !!pick.add, monitor: !!pick.monitor };
   }).filter((item) => item.add || item.monitor);
   return {
     authors: take('authors', wizardScan?.authors),
@@ -1010,8 +1187,8 @@ async function renderLibrarySetup() {
       <p class="lead">Walk through authors and series you already own. This records what is in your library, and does not request missing books.</p>
       ${wizardStepsHtml()}
       <div class="stat-row">
-        <div class="stat"><strong>${esc(lib.fileCount || 0)}</strong><span>Files found</span></div>
-        <div class="stat"><strong>${esc(lib.bookCount || 0)}</strong><span>Books</span></div>
+        <div class="stat"><strong>${lib.indexing ? '…' : esc(lib.fileCount || 0)}</strong><span>Files found</span></div>
+        <div class="stat"><strong>${lib.indexing ? '…' : esc(lib.bookCount || 0)}</strong><span>Books</span></div>
         <div class="stat"><strong>${lib.wizardCompleted ? 'Finished' : 'Not finished'}</strong><span>Setup</span></div>
       </div>
       <div class="panel">
@@ -1030,10 +1207,12 @@ async function renderLibrarySetup() {
       btn.disabled = true;
       document.getElementById('setup-msg').innerHTML = '<p class="muted">Scanning library folders…</p>';
       try {
-        wizardScan = await api('/api/library/scan');
+        wizardScan = await api('/api/library/scan', { method: 'POST' });
         wizardPicks = { authors: {}, series: {} };
         wizardStep = 1;
+        if (status.library) Object.assign(status.library, { indexing: false, fileCount: wizardScan.fileCount, bookCount: wizardScan.bookCount, empty: wizardScan.empty });
         await renderLibrarySetup();
+        pollMatching();
       } catch (err) {
         document.getElementById('setup-msg').innerHTML = `<p class="err">${esc(err.message)}</p>`;
         btn.disabled = false;
@@ -1049,15 +1228,8 @@ async function renderLibrarySetup() {
     view.innerHTML = `<h1>Library setup</h1>
       <p class="lead">Authors and series found in the library folders.</p>
       ${wizardStepsHtml()}
-      <div class="stat-row">
-        <div class="stat"><strong>${esc(wizardScan.fileCount || 0)}</strong><span>Files found</span></div>
-        <div class="stat"><strong>${esc((wizardScan.authors || []).length)}</strong><span>Authors</span></div>
-        <div class="stat"><strong>${esc((wizardScan.series || []).length)}</strong><span>Series</span></div>
-      </div>
-      <h2>Authors</h2>
-      ${pickTable('authors', wizardScan.authors) || '<p class="muted">No authors found. Add files to the library folder and scan again, or finish setup.</p>'}
-      <h2>Series</h2>
-      ${pickTable('series', wizardScan.series) || '<p class="muted">No series found. Series appear when folder metadata or the catalog lists them.</p>'}
+      <div id="match-box">${matchHtml()}</div>
+      <div id="wizard-tables">${wizardTablesHtml()}</div>
       <div class="panel">
         <h2>Add another author or series you already own</h2>
         <form class="search" id="setup-search"><input id="setup-q" type="search" placeholder="Search authors or series"></form>
@@ -1068,7 +1240,9 @@ async function renderLibrarySetup() {
         <button class="btn" id="setup-next">Continue</button>
       </div>`;
     bindWizardPicks();
-    document.getElementById('setup-back').onclick = () => { wizardStep = 0; renderLibrarySetup(); };
+    bindMatch();
+    pollMatching();
+    document.getElementById('setup-back').onclick = () => { stopMatching(); wizardStep = 0; renderLibrarySetup(); };
     document.getElementById('setup-next').onclick = () => { wizardStep = 2; renderLibrarySetup(); };
     document.getElementById('setup-search').onsubmit = async (e) => {
       e.preventDefault();
@@ -1105,6 +1279,7 @@ async function renderLibrarySetup() {
     view.innerHTML = `<h1>Library setup</h1>
       <p class="lead">Confirm which authors and series to add or monitor. Adding records titles you already have.</p>
       ${wizardStepsHtml()}
+      <div id="match-box">${matchHtml()}</div>
       <h2>Authors</h2>
       ${chosen.authors.map((a) => `<div class="list-row"><div class="list-main"><div class="title">${esc(a.name)}</div><div class="sub">${a.add ? 'Add' : ''}${a.add && a.monitor ? ' · ' : ''}${a.monitor ? 'Monitor new books' : ''}</div></div></div>`).join('') || '<p class="muted">No authors selected.</p>'}
       <h2>Series</h2>
@@ -1114,12 +1289,15 @@ async function renderLibrarySetup() {
         <button class="btn" id="setup-save">Add selected</button>
       </div>
       <div id="setup-msg"></div>`;
+    bindMatch();
+    pollMatching();
     document.getElementById('setup-back').onclick = () => { wizardStep = 1; renderLibrarySetup(); };
     document.getElementById('setup-save').onclick = async () => {
       const btn = document.getElementById('setup-save');
       btn.disabled = true;
       try {
-        await api('/api/library/add', { method: 'POST', body: chosen });
+        await stopMatching();
+        await api('/api/library/add', { method: 'POST', body: selectedWizardItems() });
         wizardStep = 3;
         await renderLibrarySetup();
       } catch (err) {
@@ -1156,14 +1334,20 @@ async function renderLibrarySetup() {
 }
 
 async function doLogout() {
+  await stopMatching();
   await api('/api/auth/logout', { method: 'POST', body: {} });
   status.user = null;
+  discoverRowsCache = [];
+  discoverOpen = false;
   wizardStep = 0;
   wizardScan = null;
   await boot();
 }
 
 async function route() {
+  discoverOpen = false;
+  discoverRun += 1;
+  if (!location.hash.startsWith('#/setup')) stopMatching();
   if (status.setupRequired) return renderSetup();
   if (!status.user) return renderLogin();
   setChrome(true);
@@ -1199,7 +1383,31 @@ async function boot() {
   if (status.user && status.library?.offerWizard && !status.library.wizardCompleted && !location.hash.replace(/^#\/?/, '') && sessionStorage.getItem('leafarr.wizardSkip') !== '1') {
     location.hash = '#/setup';
   }
+  if (status.library?.indexing) {
+    loadLibraryCounts().then(() => {
+      if (discoverOpen && document.getElementById('hide-owned')) drawDiscover();
+      else if (location.hash.startsWith('#/setup') && wizardStep === 0 && !document.getElementById('scan-library')?.disabled) renderLibrarySetup();
+    });
+  }
   await route();
+}
+
+async function start() {
+  try { await boot(); } catch (err) {
+    appBox.hidden = true;
+    authBox.hidden = true;
+    bootBox.hidden = false;
+    document.getElementById('boot-message').textContent = err.message || 'Leafarr could not be reached.';
+    if (!document.getElementById('boot-retry')) {
+      const retry = document.createElement('button');
+      retry.id = 'boot-retry';
+      retry.className = 'btn';
+      retry.type = 'button';
+      retry.textContent = 'Retry';
+      retry.onclick = () => location.reload();
+      bootBox.append(retry);
+    }
+  }
 }
 
 document.getElementById('search-form').onsubmit = (e) => {
@@ -1209,4 +1417,4 @@ document.getElementById('search-form').onsubmit = (e) => {
 };
 document.getElementById('logout').onclick = doLogout;
 window.addEventListener('hashchange', route);
-boot();
+start();

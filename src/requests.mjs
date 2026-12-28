@@ -6,15 +6,14 @@ import { applyEdition, authorBooks, getBook, seriesBooks } from './catalog.mjs';
 import { chaptarrAvailability, chaptarrBookState, chaptarrEnabled, fulfillInChaptarr } from './chaptarr.mjs';
 import { clientStatus, startClientDownload } from './downloads.mjs';
 import { findReleases } from './indexers.mjs';
+import { AUDIO_EXT, EBOOK_EXT, libraryIndex, refreshLibraryIndex } from './library-index.mjs';
 import { currentTemplate, folderParts, libraryPath } from './naming.mjs';
 import { notify } from './notify.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, libraryRoot, mediaOf, save, state } from './store.mjs';
 import { can } from './auth.mjs';
-import { cleanTitle, firstAuthor, log, logWarn, norm, randomId, safeName, UserError } from './util.mjs';
+import { background, cleanTitle, firstAuthor, log, logWarn, randomId, safeName, UserError } from './util.mjs';
 
 export const ACTIVE = ['downloading', 'processing'];
-const EBOOK_EXT = new Set(['.epub', '.azw3', '.azw', '.mobi', '.pdf', '.fb2', '.kepub']);
-const AUDIO_EXT = new Set(['.m4b', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac']);
 const EBOOK_RANK = { '.epub': 5, '.azw3': 4, '.kepub': 4, '.azw': 3, '.mobi': 3, '.fb2': 2, '.pdf': 1 };
 const AUDIO_RANK = { '.m4b': 5, '.m4a': 4, '.mp3': 3, '.flac': 2, '.opus': 2, '.ogg': 1, '.aac': 1 };
 
@@ -35,107 +34,22 @@ export function publicRequest(r) {
   };
 }
 
-async function walkLibrary(dir, exts, out = []) {
-  let entries = [];
-  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return out; }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) await walkLibrary(p, exts, out);
-    else if (exts.has(path.extname(e.name).toLowerCase())) out.push(p);
-  }
-  return out;
-}
-
-function libraryRootFor(filePath) {
-  const resolved = path.resolve(filePath);
-  const audioRoot = path.resolve(AUDIOBOOK_DIR);
-  return resolved === audioRoot || resolved.startsWith(audioRoot + path.sep) ? AUDIOBOOK_DIR : LIBRARY_DIR;
-}
-
-function titleKeys(title, authorName) {
-  const cleaned = cleanTitle(String(title || '').replace(/\s*\(\d{4}\)\s*$/, ''));
-  const keys = [norm(cleaned)];
-  if (authorName) {
-    const stripped = cleaned.replace(new RegExp(authorName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig'), ' ');
-    keys.push(norm(stripped));
-  }
-  return [...new Set(keys.filter(Boolean))];
-}
-
-function itemFromPath(root, p, mediaType) {
-  const rel = path.relative(root, p);
-  const parts = rel.split(path.sep);
-  const fileTitle = path.basename(p, path.extname(p));
-  const author = parts.length >= 2 ? parts[0] : '';
-  const folderTitle = parts.length >= 3 ? parts[1] : '';
-  const title = folderTitle || fileTitle;
-  const keys = [...new Set([...titleKeys(title, author), ...titleKeys(fileTitle, author)])];
-  return {
-    path: p,
-    key: keys[0] || '',
-    keys,
-    author: norm(firstAuthor(author)),
-    title,
-    authorName: author,
-    mediaType,
-  };
-}
-
-let libraryCache = { at: 0, ebook: [], audiobook: [] };
-async function libraryItems() {
-  if (Date.now() - libraryCache.at < 30e3) return libraryCache;
-  const ebookFiles = [...await walkLibrary(LIBRARY_DIR, EBOOK_EXT), ...await walkLibrary(AUDIOBOOK_DIR, EBOOK_EXT)];
-  const audioFiles = [...await walkLibrary(AUDIOBOOK_DIR, AUDIO_EXT), ...await walkLibrary(LIBRARY_DIR, AUDIO_EXT)];
-  libraryCache = {
-    at: Date.now(),
-    ebook: ebookFiles.map((p) => itemFromPath(libraryRootFor(p), p, 'ebook')),
-    audiobook: audioFiles.map((p) => itemFromPath(libraryRootFor(p), p, 'audiobook')),
-  };
-  return libraryCache;
-}
-
-function closeTitle(a, b) {
-  if (!a || !b || Math.min(a.length, b.length) < 8 || Math.abs(a.length - b.length) > 2) return false;
-  const rows = Array.from({ length: a.length + 1 }, (_, i) => [i]);
-  for (let j = 1; j <= b.length; j++) rows[0][j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      rows[i][j] = Math.min(
-        rows[i - 1][j] + 1,
-        rows[i][j - 1] + 1,
-        rows[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-    }
-  }
-  return rows[a.length][b.length] <= 2;
-}
-
-function titleHit(item, key) {
-  return (item.keys || [item.key]).some((k) => k === key || k.includes(key) || key.includes(k) || closeTitle(k, key));
-}
-
-function inLibrary(items, book) {
-  const key = norm(cleanTitle(book.title));
-  for (const name of book.authors || []) {
-    const author = norm(firstAuthor(name));
-    if (items.some((i) => titleHit(i, key) && (!author || !i.author || i.author === author))) {
-      return true;
-    }
-  }
-  return !(book.authors || []).length && items.some((i) => titleHit(i, key));
-}
-
-function requestStatus(bookId, mediaType) {
-  const req = state.requests.find((r) => sameMedia(r, bookId, mediaType) && r.status !== 'declined');
+function requestStatus(byBook, bookId, mediaType) {
+  const req = byBook.get(`${bookId}:${mediaType}`);
   if (!req) return null;
   return { state: req.status, progress: req.progress || 0, requestId: req.id };
 }
 
 export async function statusResolver() {
-  const items = await libraryItems();
+  const index = await libraryIndex();
+  const byBook = new Map();
+  for (const r of state.requests) {
+    const k = `${r.bookId}:${reqMedia(r)}`;
+    if (r.status !== 'declined' && !byBook.has(k)) byBook.set(k, r);
+  }
   return (book) => {
-    const ebook = inLibrary(items.ebook, book) ? { state: 'available' } : requestStatus(book.id, 'ebook');
-    const audiobook = inLibrary(items.audiobook, book) ? { state: 'available' } : requestStatus(book.id, 'audiobook');
+    const ebook = index.has.ebook(book) ? { state: 'available' } : requestStatus(byBook, book.id, 'ebook');
+    const audiobook = index.has.audiobook(book) ? { state: 'available' } : requestStatus(byBook, book.id, 'audiobook');
     const stateName = ebook?.state === 'available' || audiobook?.state === 'available'
       ? 'available'
       : ebook?.state || audiobook?.state || null;
@@ -541,7 +455,7 @@ async function importDownload(req, src, keep) {
   const destDir = libraryPath(libraryRoot(media), folderParts(currentTemplate(state.settings), req.book));
   const user = state.users.find((u) => u.id === req.requestedBy);
   await writeSidecar(destDir, req.book, user, media);
-  libraryCache.at = 0;
+  refreshLibraryIndex().catch((e) => logWarn('Library index:', e.message));
   touch(req, { status: 'available', path: dest, message: null });
   await save.requests();
   const ready = media === 'audiobook' ? 'is ready to listen' : 'is ready to read';
@@ -556,7 +470,7 @@ export async function poll() {
       try {
         const st = await chaptarrBookState(req.chaptarr.bookId);
         if (st.state === 'available') {
-          libraryCache.at = 0;
+          refreshLibraryIndex().catch((e) => logWarn('Library index:', e.message));
           touch(req, { status: 'available', progress: 100, message: null, release: st.release || req.release || null });
           await save.requests();
           const ready = reqMedia(req) === 'audiobook' ? 'is ready to listen' : 'is ready to read';
@@ -593,7 +507,7 @@ export async function poll() {
     }
   }
   if (state.watches.some((w) => Date.now() - (w.lastCheck || 0) > 30 * 60e3)) {
-    pollWatches().catch((e) => logWarn('Author watches:', e.message));
+    background(pollWatches).catch((e) => logWarn('Author watches:', e.message));
   }
   const retryH = Number(state.settings.general.retryHours) || 0;
   if (retryH > 0) {

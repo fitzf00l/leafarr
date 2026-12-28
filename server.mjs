@@ -6,13 +6,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, createLocalUser, endSessionsOf, login, logout, publicUser, sessionUser, setupOwner, setupRequired } from './src/auth.mjs';
 import {
-  applyEdition, authorBooks, catalogName, discoverRows, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
+  applyEdition, authorBooks, catalogName, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
   searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
 } from './src/catalog.mjs';
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
-import { addOwned, finishWizard, libraryStatus, ownedLibrary, scanLibrary } from './src/library.mjs';
+import { allDiscoverRows, discoverRow, refreshStaleDiscoverRows, rowLimit, storedDiscoverRows } from './src/discover.mjs';
+import { flushCaches, loadCaches } from './src/disk-cache.mjs';
+import {
+  addOwned, cancelScan, finishWizard, libraryStatus, libraryStatusReady, ownedLibrary, scanLibrary, scanProgress, startScan,
+} from './src/library.mjs';
+import { peekLibraryIndex } from './src/library-index.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
 import { EVENTS, testNotify } from './src/notify.mjs';
 import { testNzbget } from './src/nzbget.mjs';
@@ -25,7 +30,7 @@ import {
 import { testSab } from './src/sab.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, loadState, mediaOf, save, state } from './src/store.mjs';
 import { testTransmission } from './src/transmission.mjs';
-import { appUrl, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, uncache, UserError } from './src/util.mjs';
+import { appUrl, background, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, UserError } from './src/util.mjs';
 
 const VERSION = JSON.parse(fss.readFileSync(new URL('./package.json', import.meta.url))).version;
 const PORT = Number(process.env.PORT || 5058);
@@ -209,7 +214,6 @@ function applySettings(body) {
     }
   }
   delete s.kavita;
-  uncache('discover:');
 }
 
 const MIME = {
@@ -239,12 +243,12 @@ const MANAGER = { auth: true, perm: 'manageRequests' };
 const ADMIN = { auth: true, admin: true };
 
 route('GET', '/api/health', PUBLIC_ROUTE, () => ({ ok: true, version: VERSION }));
-route('GET', '/api/status', PUBLIC_ROUTE, async ({ user }) => ({
+route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
   version: VERSION,
   setupRequired: setupRequired(),
   catalog: catalogName(),
   user: publicUser(user),
-  library: user ? await libraryStatus() : null,
+  library: user ? libraryStatus() : null,
 }));
 route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
   const user = await setupOwner(body);
@@ -274,16 +278,17 @@ route('GET', '/api/config', USER, () => ({
   language: state.settings.general.contentLanguage,
   catalog: catalogName(),
   chaptarr: chaptarrEnabled(),
-  rowItems: Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36)),
+  rowItems: rowLimit(),
 }));
-const discoverRowLimit = () => Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36));
-route('GET', '/api/discover', USER, async () => {
-  const rows = await discoverRows(state.settings.general.discoverGenres, 200);
-  return Promise.all(rows.map(async (r) => ({ ...r, items: await annotate(r.items) })));
-});
+const hideOwnedOf = (url) => url.searchParams.get('hideOwned') === '1';
+const annotateRow = async (row) => (row.items ? { ...row, items: await annotate(row.items) } : row);
+route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await allDiscoverRows({ hideOwned: hideOwnedOf(url) })).map(annotateRow)));
+route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all(storedDiscoverRows({ hideOwned: hideOwnedOf(url) }).map(annotateRow)));
+route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverRow(url.searchParams.get('id') || '', { hideOwned: hideOwnedOf(url) })));
 route('GET', '/api/lists', USER, async () => {
-  const rows = await discoverRows([], discoverRowLimit());
-  return Promise.all(rows.filter((r) => r.id === 'want-to-read' || r.id === 'currently-reading').map(async (r) => ({ ...r, items: await annotate(r.items) })));
+  if (catalogName() !== 'Hardcover') return [];
+  const rows = [await discoverRow('want-to-read'), await discoverRow('currently-reading')];
+  return Promise.all(rows.filter((r) => r.items.length).map(annotateRow));
 });
 route('GET', '/api/search', USER, async ({ url }) => {
   const q = (url.searchParams.get('q') || '').trim();
@@ -385,9 +390,12 @@ route('DELETE', /^\/api\/requests\/([a-z0-9]+)$/, USER, async ({ m, user }) => {
   return { ok: true };
 });
 
-route('GET', '/api/library', USER, async () => ({ ...(await libraryStatus()), owned: ownedLibrary() }));
+route('GET', '/api/library', USER, async ({ url }) => ({ ...(url.searchParams.get('owned') === '1' ? libraryStatus() : await libraryStatusReady()), owned: ownedLibrary() }));
 route('GET', '/api/library/scan', USER, async ({ url }) => scanLibrary({ matchCatalog: url.searchParams.get('match') !== '0' }));
-route('POST', '/api/library/add', USER, async ({ user, body }) => addOwned(user, body));
+route('POST', '/api/library/scan', USER, () => startScan());
+route('GET', '/api/library/scan/progress', USER, () => scanProgress());
+route('DELETE', '/api/library/scan', USER, () => cancelScan());
+route('POST', '/api/library/add', { ...USER, maxBody: 2e6 }, async ({ user, body }) => addOwned(user, body));
 route('POST', '/api/library/wizard', USER, async ({ user, body }) => {
   if (body?.finish === false) throw new UserError('invalid_request');
   return finishWizard(user);
@@ -521,6 +529,7 @@ const server = http.createServer(async (req, res) => {
 
 try {
   await loadState();
+  await loadCaches();
 } catch (e) {
   logError(e.message);
   await flushLog();
@@ -532,6 +541,8 @@ try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
 server.listen(PORT, () => {
   log(`Leafarr ${VERSION} listening on port ${server.address().port}`);
   if (setupRequired()) log('Setup required: open the web interface and create the owner account');
+  peekLibraryIndex();
+  if (!setupRequired()) refreshStaleDiscoverRows();
 });
 let stopping = false;
 async function shutdown(signal) {
@@ -541,7 +552,8 @@ async function shutdown(signal) {
   setTimeout(() => process.exit(0), 8000).unref();
   server.close();
   server.closeIdleConnections?.();
-  await Promise.allSettled(Object.values(save).map((write) => write()));
+  cancelScan();
+  await Promise.allSettled([...Object.values(save).map((write) => write()), flushCaches()]);
   await flushLog();
   process.exit(0);
 }
@@ -549,4 +561,4 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 setInterval(poll, 15000);
 poll();
-setInterval(() => pollWatches().catch((e) => logWarn('Author watches:', e.message)), 30 * 60e3);
+setInterval(() => background(pollWatches).catch((e) => logWarn('Author watches:', e.message)), 30 * 60e3);

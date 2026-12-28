@@ -13,6 +13,7 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 - Request an ebook, an audiobook, or both for the same title
 - Request every book in a series or by an author, and watch an author for new books
 - Authors tab for author search, series pages, and watches
+- Library setup wizard to scan existing folders and record authors and series you already own
 - Pick language, format, publisher, and ISBN before requesting
 - Request with pending / downloading / available status
 - Admin approval, or auto-approve per user
@@ -50,8 +51,9 @@ Put downloads and the libraries on the same disk so torrents can be hardlinked.
 ## First start
 
 1. Create the owner account.
-2. In **Settings**, add a Hardcover API token and connect Chaptarr. Prowlarr, indexers, and download clients are only needed when Chaptarr is off.
-3. Other people sign in with a local account.
+2. Open **Library setup** to scan the ebook and audiobook folders, then add or monitor authors and series you already own.
+3. In **Settings**, add a Hardcover API token and connect Chaptarr. Prowlarr, indexers, and download clients are only needed when Chaptarr is off.
+4. Other people sign in with a local account.
 
 Ebook indexer categories are `7020` and `7000`. Audiobook categories are `3030` and `3000`. Add the broader Books category if a search finds nothing.
 

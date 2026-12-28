@@ -12,6 +12,7 @@ import {
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
+import { addOwned, finishWizard, libraryStatus, ownedLibrary, scanLibrary } from './src/library.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
 import { EVENTS, testNotify } from './src/notify.mjs';
 import { testNzbget } from './src/nzbget.mjs';
@@ -19,7 +20,7 @@ import { testQbit } from './src/qbit.mjs';
 import {
   ACTIVE, approveRequest, bookFor, createManualRequest, createRequest, declineRequest, poll, pollWatches, publicRequest,
   publicWatch, requestAuthorBooks, requestSeriesBooks, requestWithRelease, searchManual, statusResolver,
-  unwatchAuthor, watchAuthor,
+  unwatchAuthor, watchAuthor, watchSeries,
 } from './src/requests.mjs';
 import { testSab } from './src/sab.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, loadState, mediaOf, save, state } from './src/store.mjs';
@@ -238,11 +239,12 @@ const MANAGER = { auth: true, perm: 'manageRequests' };
 const ADMIN = { auth: true, admin: true };
 
 route('GET', '/api/health', PUBLIC_ROUTE, () => ({ ok: true, version: VERSION }));
-route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
+route('GET', '/api/status', PUBLIC_ROUTE, async ({ user }) => ({
   version: VERSION,
   setupRequired: setupRequired(),
   catalog: catalogName(),
   user: publicUser(user),
+  library: user ? await libraryStatus() : null,
 }));
 route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
   const user = await setupOwner(body);
@@ -298,7 +300,7 @@ route('GET', '/api/authors', USER, async ({ url }) => {
 route('GET', /^\/api\/author\/(OL\d+A|HC\d+)$/, USER, async ({ m, user }) => {
   const author = await getAuthor(m[1]);
   const books = await annotate(await authorBooks(m[1], { limit: 200 }));
-  const watch = state.watches.find((w) => w.authorId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
+  const watch = state.watches.find((w) => w.authorId === m[1] && !w.seriesId && (w.requestedBy === user.id || user.role === 'admin'));
   return { ...author, books, booksCount: books.length, watch: watch ? publicWatch(watch) : null };
 });
 route('GET', '/api/series', USER, async ({ url }) => {
@@ -306,15 +308,20 @@ route('GET', '/api/series', USER, async ({ url }) => {
   if (!q) return [];
   return searchSeries(q, { limit: 16 });
 });
-route('GET', /^\/api\/series\/(HC\d+)$/, USER, async ({ m }) => {
+route('GET', /^\/api\/series\/(HC\d+)$/, USER, async ({ m, user }) => {
   const series = await getSeries(m[1]);
-  return { ...series, books: await annotate(await seriesBooks(m[1], { limit: 80 })) };
+  const watch = state.watches.find((w) => w.seriesId === m[1] && (w.requestedBy === user.id || user.role === 'admin'));
+  return { ...series, books: await annotate(await seriesBooks(m[1], { limit: 80 })), watch: watch ? publicWatch(watch) : null };
 });
 route('GET', '/api/watches', USER, ({ user }) => {
   const all = user.role === 'admin';
   return state.watches.filter((w) => all || w.requestedBy === user.id).map(publicWatch);
 });
 route('POST', '/api/watches', USER, async ({ user, body }) => {
+  if (body.seriesId) {
+    if (!validSeriesId(body.seriesId)) throw new UserError('invalid_series');
+    return watchSeries(user, await getSeries(body.seriesId), body.mediaType);
+  }
   if (!validAuthorId(body.authorId)) throw new UserError('invalid_author');
   return watchAuthor(user, await getAuthor(body.authorId), body.mediaType);
 });
@@ -376,6 +383,14 @@ route('DELETE', /^\/api\/requests\/([a-z0-9]+)$/, USER, async ({ m, user }) => {
   state.requests = state.requests.filter((x) => x.id !== m[1]);
   await save.requests();
   return { ok: true };
+});
+
+route('GET', '/api/library', USER, async () => ({ ...(await libraryStatus()), owned: ownedLibrary() }));
+route('GET', '/api/library/scan', USER, async ({ url }) => scanLibrary({ matchCatalog: url.searchParams.get('match') !== '0' }));
+route('POST', '/api/library/add', USER, async ({ user, body }) => addOwned(user, body));
+route('POST', '/api/library/wizard', USER, async ({ user, body }) => {
+  if (body?.finish === false) throw new UserError('invalid_request');
+  return finishWizard(user);
 });
 
 route('GET', '/api/users', ADMIN, () => state.users.map((u) => publicUser(u, true)));

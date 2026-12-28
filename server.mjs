@@ -6,13 +6,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, createLocalUser, endSessionsOf, login, logout, publicUser, sessionUser, setupOwner, setupRequired } from './src/auth.mjs';
 import {
-  applyEdition, authorBooks, catalogName, discoverRows, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
+  applyEdition, authorBooks, catalogName, GENRES, getAuthor, getSeries, searchAuthors, searchCatalog,
   searchSeries, seriesBooks, subjectBooks, validAuthorId, validBookId, validSeriesId,
 } from './src/catalog.mjs';
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
-import { addOwned, finishWizard, libraryStatus, ownedLibrary, scanLibrary } from './src/library.mjs';
+import { discoverAll, discoverOne, discoverRowList, shownRowItems } from './src/discover.mjs';
+import { flushDiskCaches } from './src/disk-cache.mjs';
+import {
+  addOwned, cancelScan, finishWizard, libraryCounts, libraryStatus, ownedLibrary, scanLibrary, scanProgress, startScan,
+} from './src/library.mjs';
+import { startLibraryIndex } from './src/library-index.mjs';
 import { folderParts, parseFolderTemplate, PREVIEW_BOOKS } from './src/naming.mjs';
 import { EVENTS, testNotify } from './src/notify.mjs';
 import { testNzbget } from './src/nzbget.mjs';
@@ -25,7 +30,7 @@ import {
 import { testSab } from './src/sab.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, loadState, mediaOf, save, state } from './src/store.mjs';
 import { testTransmission } from './src/transmission.mjs';
-import { appUrl, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, uncache, UserError } from './src/util.mjs';
+import { appUrl, flushLog, log, logBuffer, logError, logWarn, randomId, trimUrl, UserError } from './src/util.mjs';
 
 const VERSION = JSON.parse(fss.readFileSync(new URL('./package.json', import.meta.url))).version;
 const PORT = Number(process.env.PORT || 5058);
@@ -209,7 +214,6 @@ function applySettings(body) {
     }
   }
   delete s.kavita;
-  uncache('discover:');
 }
 
 const MIME = {
@@ -239,12 +243,12 @@ const MANAGER = { auth: true, perm: 'manageRequests' };
 const ADMIN = { auth: true, admin: true };
 
 route('GET', '/api/health', PUBLIC_ROUTE, () => ({ ok: true, version: VERSION }));
-route('GET', '/api/status', PUBLIC_ROUTE, async ({ user }) => ({
+route('GET', '/api/status', PUBLIC_ROUTE, ({ user }) => ({
   version: VERSION,
   setupRequired: setupRequired(),
   catalog: catalogName(),
   user: publicUser(user),
-  library: user ? await libraryStatus() : null,
+  library: user ? libraryStatus() : null,
 }));
 route('POST', '/api/setup', PUBLIC_ROUTE, async ({ req, res, body }) => {
   const user = await setupOwner(body);
@@ -274,16 +278,17 @@ route('GET', '/api/config', USER, () => ({
   language: state.settings.general.contentLanguage,
   catalog: catalogName(),
   chaptarr: chaptarrEnabled(),
-  rowItems: Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36)),
+  rowItems: shownRowItems(),
 }));
-const discoverRowLimit = () => Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36));
-route('GET', '/api/discover', USER, async () => {
-  const rows = await discoverRows(state.settings.general.discoverGenres, 200);
-  return Promise.all(rows.map(async (r) => ({ ...r, items: await annotate(r.items) })));
-});
+const hideOwned = (url) => url.searchParams.get('hideOwned') === '1';
+const annotateRow = async (row) => (row.items ? { ...row, items: await annotate(row.items) } : row);
+route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url) })).map(annotateRow)));
+route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url) })).map(annotateRow)));
+route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url) })));
 route('GET', '/api/lists', USER, async () => {
-  const rows = await discoverRows([], discoverRowLimit());
-  return Promise.all(rows.filter((r) => r.id === 'want-to-read' || r.id === 'currently-reading').map(async (r) => ({ ...r, items: await annotate(r.items) })));
+  if (catalogName() !== 'Hardcover') return [];
+  const rows = [await discoverOne('want-to-read'), await discoverOne('currently-reading')];
+  return Promise.all(rows.filter((r) => r.items.length).map(annotateRow));
 });
 route('GET', '/api/search', USER, async ({ url }) => {
   const q = (url.searchParams.get('q') || '').trim();
@@ -385,9 +390,12 @@ route('DELETE', /^\/api\/requests\/([a-z0-9]+)$/, USER, async ({ m, user }) => {
   return { ok: true };
 });
 
-route('GET', '/api/library', USER, async () => ({ ...(await libraryStatus()), owned: ownedLibrary() }));
+route('GET', '/api/library', USER, async ({ url }) => ({ ...(url.searchParams.get('owned') === '1' ? libraryStatus() : await libraryCounts()), owned: ownedLibrary() }));
 route('GET', '/api/library/scan', USER, async ({ url }) => scanLibrary({ matchCatalog: url.searchParams.get('match') !== '0' }));
-route('POST', '/api/library/add', USER, async ({ user, body }) => addOwned(user, body));
+route('POST', '/api/library/scan', USER, () => startScan());
+route('GET', '/api/library/scan/progress', USER, () => scanProgress());
+route('DELETE', '/api/library/scan', USER, () => cancelScan());
+route('POST', '/api/library/add', { ...USER, maxBody: 5e6 }, async ({ user, body }) => addOwned(user, body));
 route('POST', '/api/library/wizard', USER, async ({ user, body }) => {
   if (body?.finish === false) throw new UserError('invalid_request');
   return finishWizard(user);
@@ -529,6 +537,8 @@ try {
 try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
   logWarn(`Library folder template "${state.settings.library?.folderTemplate}" is not valid (${e.code}); imports use {author}/{title}`);
 }
+await startLibraryIndex();
+discoverRowList().catch(() => {});
 server.listen(PORT, () => {
   log(`Leafarr ${VERSION} listening on port ${server.address().port}`);
   if (setupRequired()) log('Setup required: open the web interface and create the owner account');
@@ -541,7 +551,9 @@ async function shutdown(signal) {
   setTimeout(() => process.exit(0), 8000).unref();
   server.close();
   server.closeIdleConnections?.();
+  await cancelScan();
   await Promise.allSettled(Object.values(save).map((write) => write()));
+  await flushDiskCaches();
   await flushLog();
   process.exit(0);
 }

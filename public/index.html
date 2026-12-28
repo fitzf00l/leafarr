@@ -7,9 +7,13 @@
   <title>Leafarr</title>
   <link rel="icon" href="/logo.svg?v=greenleaf">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=0.6.10">
+  <link rel="stylesheet" href="/style.css?v=0.6.11">
 </head>
 <body>
+  <div id="boot-loading" role="status">
+    <div class="auth-brand"><img src="/logo.svg?v=greenleaf" alt="" width="52" height="52"><span>Leafarr</span></div>
+    <p class="muted">Loading…</p>
+  </div>
   <div id="auth" hidden></div>
   <div id="app" hidden>
     <aside class="sidebar">
@@ -46,6 +50,6 @@
       <a href="#/more" data-nav="more">More</a>
     </nav>
   </div>
-  <script type="module" src="/app.js?v=0.6.10"></script>
+  <script type="module" src="/app.js?v=0.6.11"></script>
 </body>
 </html>

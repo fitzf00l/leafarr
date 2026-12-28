@@ -1,6 +1,6 @@
 // Hardcover GraphQL catalog: search, discover rows, shelves, book and edition details
 import { state } from './store.mjs';
-import { cached, langName, stripHtml, UserError } from './util.mjs';
+import { cached, cancelled, isBackground, laneOf, langName, priorityQueue, stripHtml, UserError } from './util.mjs';
 
 const API = 'https://api.hardcover.app/v1/graphql';
 const UA = 'Leafarr/0.4 (book request manager)';
@@ -50,6 +50,13 @@ const BOOK_FIELDS = `${BOOK_CORE}
 `;
 const BOOK_LIST_FIELDS = `${BOOK_FIELDS}
   book_series(limit: 4) { series { name } }
+`;
+// Discover rows only need what a card and the comic filter use.
+const BOOK_ROW_FIELDS = `
+  id title release_year pages rating ratings_count
+  book_category_id cached_image cached_contributors cached_featured_series cached_tags
+  default_physical_edition { isbn_13 isbn_10 publisher { name } }
+  default_ebook_edition { isbn_13 isbn_10 publisher { name } }
 `;
 const COMIC_LABEL = /\b(comic books?|graphic novels?|manga|manhwa|manhua|webcomics?|strips)\b|comics?\s*&\s*graphic novels?/i;
 const COMIC_WEAK = /\bcomics?\b/i;
@@ -129,12 +136,8 @@ function keepCatalogBook(book, comicContext) {
 
 const keepBook = (book) => book && !isComicBook(book);
 
-let chain = Promise.resolve();
-const enqueue = (fn) => {
-  const run = chain.then(fn, fn);
-  chain = run.catch(() => {});
-  return run;
-};
+const enqueue = priorityQueue({ gap: Number(process.env.HARDCOVER_BACKGROUND_GAP ?? 250) });
+let cooldownUntil = 0;
 
 export const hardcoverEnabled = (conf = state.settings?.hardcover) =>
   !!conf && conf.enabled !== false && !!String(conf.apiToken || '').trim();
@@ -147,7 +150,12 @@ const tokenOf = (conf = state.settings?.hardcover) => {
 async function gql(query, variables = {}, conf = state.settings?.hardcover) {
   const token = tokenOf(conf);
   if (!token) throw new UserError('hardcover_not_configured');
+  const ctx = laneOf();
   return enqueue(async () => {
+    if (isBackground(ctx)) {
+      if (ctx.signal?.aborted) throw cancelled();
+      if (Date.now() < cooldownUntil) throw new UserError('hardcover_rate_limited');
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       let r;
       try {
@@ -165,6 +173,10 @@ async function gql(query, variables = {}, conf = state.settings?.hardcover) {
         throw new UserError('hardcover_unreachable');
       }
       if (r.status === 429) {
+        if (isBackground(ctx)) {
+          cooldownUntil = Date.now() + 60e3;
+          throw new UserError('hardcover_rate_limited');
+        }
         const wait = Math.min(8, Number(r.headers.get('retry-after')) || 1 + attempt);
         await new Promise((ok) => setTimeout(ok, wait * 1000));
         continue;
@@ -295,11 +307,11 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
   });
 }
 
-async function booksByIds(ids) {
+async function booksByIds(ids, fields = BOOK_LIST_FIELDS) {
   const list = [...new Set((ids || []).map(Number).filter(Boolean))];
   if (!list.length) return [];
   const data = await gql(
-    `query($ids: [Int!]!) { books(where: {id: {_in: $ids}}, limit: 100) { ${BOOK_LIST_FIELDS} } }`,
+    `query($ids: [Int!]!) { books(where: {id: {_in: $ids}}, limit: 100) { ${fields} } }`,
     { ids: list },
   );
   const byId = new Map((data.books || []).map((b) => [b.id, fromBook(b)]));
@@ -308,26 +320,27 @@ async function booksByIds(ids) {
 
 export async function trendingBooks({ limit = 18 } = {}) {
   return cached(`hc:trending:${limit}`, 30 * 60e3, async () => {
+    const want = Math.min(100, limit + 12);
     const data = await gql('query { books_trending(duration: week, limit: 100) { ids } }');
-    return (await booksByIds((data.books_trending?.ids || []).slice(0, 100))).slice(0, limit);
+    return (await booksByIds((data.books_trending?.ids || []).slice(0, want), BOOK_ROW_FIELDS)).slice(0, limit);
   });
 }
 
-export async function subjectBooks(subject, { limit = 18, offset = 0 } = {}) {
+export async function subjectBooks(subject, { limit = 18, offset = 0, row = false } = {}) {
   const slug = GENRE_SLUGS[subject] || String(subject || '').trim().toLowerCase().replace(/_/g, '-');
   const want = (GENRE_NAMES[subject] || slug.replace(/-/g, ' ')).toLowerCase();
   if (!slug) return [];
   const start = Math.max(0, Number(offset) || 0);
-  return cached(`hc:subject:${slug}:${limit}:${start}`, 30 * 60e3, async () => {
+  return cached(`hc:subject:${slug}:${limit}:${start}:${row ? 'row' : 'full'}`, 30 * 60e3, async () => {
     const kept = [];
     const seen = new Set();
-    const pageSize = Math.min(100, Math.max(40, limit));
+    const pageSize = Math.min(100, Math.max(40, row ? limit + 12 : limit));
     const picked = () => {
       const tagged = kept.filter((b) => (b.subjects || []).some((s) => String(s).toLowerCase() === want || String(s).toLowerCase().includes(want)));
       return tagged.length >= Math.min(6, limit) ? tagged : kept;
     };
     let offset = start;
-    for (let page = 0; page < 8 && picked().length < limit; page++) {
+    for (let page = 0; page < (row ? 3 : 8) && picked().length < limit; page++) {
       const data = await gql(
         `query($slug: String!, $n: Int!, $offset: Int!) {
           books(
@@ -335,7 +348,7 @@ export async function subjectBooks(subject, { limit = 18, offset = 0 } = {}) {
             order_by: { users_count: desc }
             limit: $n
             offset: $offset
-          ) { ${BOOK_LIST_FIELDS} }
+          ) { ${row ? BOOK_ROW_FIELDS : BOOK_LIST_FIELDS} }
         }`,
         { slug, n: pageSize, offset },
       );
@@ -358,37 +371,25 @@ async function shelfBooks(statusId, limit) {
     `query($status: Int!, $n: Int!) {
       me {
         user_books(where: { status_id: { _eq: $status } }, order_by: { updated_at: desc }, limit: $n) {
-          book { ${BOOK_LIST_FIELDS} }
+          book { ${BOOK_ROW_FIELDS} }
         }
       }
     }`,
-    { status: statusId, n: Math.min(200, Math.max(limit, limit + 40)) },
+    { status: statusId, n: Math.min(200, limit + 10) },
   );
   const me = Array.isArray(data.me) ? data.me[0] : data.me;
-  return (me?.user_books || []).map((row) => fromBook(row.book)).filter((b) => b.id && keepBook(b));
+  return (me?.user_books || []).filter((row) => row.book).map((row) => fromBook(row.book)).filter((b) => b.id && keepBook(b)).slice(0, limit);
 }
 
-export async function discoverRows(genres, limit = 18) {
-  const rows = [];
-  const shelfLimit = Math.max(limit, 50);
-  try {
-    const want = await cached(`hc:shelf:1:${shelfLimit}`, 10 * 60e3, () => shelfBooks(1, shelfLimit));
-    if (want.length) rows.push({ id: 'want-to-read', title: 'Want to read', items: want });
-  } catch { /* token may lack library scope */ }
-  try {
-    const reading = await cached(`hc:shelf:2:${shelfLimit}`, 10 * 60e3, () => shelfBooks(2, shelfLimit));
-    if (reading.length) rows.push({ id: 'currently-reading', title: 'Currently reading', items: reading });
-  } catch { /* optional shelf */ }
-  try {
-    rows.push({ id: 'trending', title: 'Trending this week', items: await trendingBooks({ limit: Math.max(limit, 25) }) });
-  } catch { /* skip trending if Hardcover is busy */ }
-  for (const g of genres || []) {
-    try {
-      const items = await subjectBooks(g, { limit });
-      if (items.length) rows.push({ id: g, title: g.replace(/_/g, ' '), items });
-    } catch { /* skip a genre Hardcover does not know */ }
-  }
-  return rows;
+export const SHELVES = [
+  { id: 'want-to-read', title: 'Want to read', status: 1 },
+  { id: 'currently-reading', title: 'Currently reading', status: 2 },
+];
+
+export async function shelfRow(id, limit) {
+  const shelf = SHELVES.find((x) => x.id === id);
+  if (!shelf) return [];
+  return cached(`hc:shelf:${shelf.status}:${limit}`, 10 * 60e3, () => shelfBooks(shelf.status, limit));
 }
 
 export async function getBook(id) {
@@ -682,4 +683,48 @@ export async function authorBooks(id, { limit = 200 } = {}) {
     }
     return [...best.values()];
   });
+}
+
+// Single-request lookups for the library wizard. Several searches share one request when Hardcover allows it.
+const LOOKUP_TYPES = { author: 'Author', title: 'Book', series: 'Series' };
+let batchLookups = true;
+
+function seriesDoc(d) {
+  return {
+    id: `HC${d.id}`,
+    name: d.name || 'Series',
+    booksCount: d.primary_books_count || d.books_count || 0,
+    author: d.author_name || d.author?.name || '',
+    authorId: d.author_id ? `HC${d.author_id}` : (d.author?.id ? `HC${d.author.id}` : ''),
+  };
+}
+
+function lookupHits(kind, result) {
+  const docs = (result?.hits || []).map((h) => h.document || h);
+  if (kind === 'author') {
+    return docs.map(fromAuthorDoc).filter((a) => a.hardcoverId && !String(a.name || '').includes(',') && !/^adapted by\b/i.test(a.name || ''));
+  }
+  if (kind === 'series') return docs.map(seriesDoc).filter((x) => /^HC\d+$/.test(x.id));
+  return docs.map(fromSearchDoc).filter((b) => /^HC\d+$/.test(b.id) && (b.authors || []).length && keepBook(b));
+}
+
+async function lookupRequest(kind, queries) {
+  const vars = { n: 8 };
+  queries.forEach((q, i) => { vars[`q${i}`] = q; });
+  const decl = queries.map((_, i) => `$q${i}: String!`).join(', ');
+  const body = queries.map((_, i) => `s${i}: search(query: $q${i}, query_type: "${LOOKUP_TYPES[kind]}", per_page: $n, page: 1) { results }`).join('\n');
+  const data = await gql(`query($n: Int!, ${decl}) { ${body} }`, vars);
+  return queries.map((_, i) => lookupHits(kind, data[`s${i}`]?.results));
+}
+
+export async function lookupMany(kind, queries) {
+  if (queries.length > 1 && batchLookups) {
+    try { return await lookupRequest(kind, queries); } catch (e) {
+      if (e.code !== 'hardcover_error') throw e;
+      batchLookups = false;
+    }
+  }
+  const out = [];
+  for (const q of queries) out.push((await lookupRequest(kind, [q]))[0]);
+  return out;
 }

@@ -64,7 +64,9 @@ async function withServer(fn) {
     await waitFor(`${base}/api/health`);
     await fn(base);
   } finally {
+    const exited = new Promise((ok) => (child.exitCode !== null ? ok() : child.once('exit', ok)));
     child.kill('SIGTERM');
+    await exited;
     await fs.rm(dir, { recursive: true, force: true });
   }
 }

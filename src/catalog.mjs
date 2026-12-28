@@ -1,6 +1,7 @@
 // Catalog facade: Hardcover when configured, otherwise Open Library
+import crypto from 'node:crypto';
 import { state } from './store.mjs';
-import { cached, fetchJson, langName, stripHtml } from './util.mjs';
+import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } from './util.mjs';
 import * as hardcover from './hardcover.mjs';
 import { isComicBook } from './hardcover.mjs';
 
@@ -8,6 +9,10 @@ export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
 export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
 export const validSeriesId = (id) => /^HC\d+$/.test(String(id || ''));
 export const catalogName = () => (hardcover.hardcoverEnabled() ? 'Hardcover' : 'Open Library');
+
+export const catalogId = () => (hardcover.hardcoverEnabled()
+  ? `hc-${crypto.createHash('sha256').update(String(state.settings.hardcover.apiToken).trim()).digest('hex').slice(0, 10)}`
+  : 'ol');
 
 const OL = 'https://openlibrary.org';
 const UA = { 'User-Agent': 'Leafarr/0.4 (book request manager; +https://openlibrary.org)' };
@@ -67,8 +72,14 @@ function fromSubjectWork(w) {
   };
 }
 
+const olBackground = priorityQueue({ gap: 300 });
+function olFetch(url) {
+  const run = () => fetchJson(url, { headers: UA }, 20000);
+  return isBackground() ? olBackground(run) : run();
+}
+
 async function ol(path) {
-  return fetchJson(`${OL}${path}`, { headers: UA }, 20000);
+  return olFetch(`${OL}${path}`);
 }
 
 export async function searchCatalog(q, { limit = 24 } = {}) {
@@ -80,19 +91,19 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
     const url = /^\d{9}[\dXx]$|^\d{13}$/.test(isbn)
       ? `${OL}/search.json?isbn=${encodeURIComponent(isbn)}&limit=${limit}&fields=${SEARCH_FIELDS}`
       : `${OL}/search.json?q=${encodeURIComponent(query)}&limit=${limit}&fields=${SEARCH_FIELDS}`;
-    const d = await fetchJson(url, { headers: UA }, 20000);
+    const d = await olFetch(url);
     return (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
   });
 }
 
-export async function subjectBooks(subject, { limit = 18, offset = 0 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit, offset });
+export async function subjectBooks(subject, { limit = 18, offset = 0, row = false } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit, offset, row });
   const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
   if (!id) return [];
   const start = Math.max(0, Number(offset) || 0);
   return cached(`subject:${id}:${limit}:${start}`, 30 * 60e3, async () => {
     const q = `subject:${id.replace(/_/g, ' ')}`;
-    const d = await fetchJson(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`);
     const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
     if (items.length) return items;
     const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}&offset=${start}`);
@@ -111,23 +122,39 @@ export async function trendingBooks({ limit = 18 } = {}) {
   });
 }
 
-export async function discoverRows(genres, limit = 18) {
-  if (hardcover.hardcoverEnabled()) {
-    const rows = await hardcover.discoverRows(genres, limit);
-    return rows.map((r) => {
-      const meta = GENRES.find((x) => x.id === r.id);
-      return meta ? { ...r, title: meta.name } : r;
-    });
-  }
-  const rows = [{ id: 'trending', title: 'Trending today', items: await trendingBooks({ limit }) }];
+export function discoverPlan(genres) {
+  const hc = hardcover.hardcoverEnabled();
+  const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title })) : [];
+  rows.push({ id: 'trending', title: hc ? 'Trending this week' : 'Trending today' });
   for (const g of genres || []) {
+    if (rows.some((r) => r.id === g)) continue;
     const meta = GENRES.find((x) => x.id === g) || { id: g, name: g.replace(/_/g, ' ') };
-    try {
-      rows.push({ id: meta.id, title: meta.name, items: await subjectBooks(meta.id, { limit }) });
-    } catch { /* skip a genre that Open Library does not know */ }
+    rows.push({ id: meta.id, title: meta.name });
   }
   return rows;
 }
+
+export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
+
+export async function discoverRow(id, limit) {
+  if (id === 'trending') return trendingBooks({ limit });
+  if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit) : [];
+  return subjectBooks(id, { limit, row: true });
+}
+
+// Cheap wizard lookups: one search per query, batched where the catalog allows it.
+export async function lookupMany(kind, queries) {
+  if (hardcover.hardcoverEnabled()) return hardcover.lookupMany(kind, queries);
+  const out = [];
+  for (const q of queries) {
+    if (kind === 'author') out.push(await searchAuthors(q, { limit: 8 }));
+    else if (kind === 'title') out.push(await searchCatalog(q, { limit: 8 }));
+    else out.push([]);
+  }
+  return out;
+}
+export const lookupBatchSize = () => (hardcover.hardcoverEnabled() ? 5 : 1);
+export const canMatchSeries = () => hardcover.hardcoverEnabled();
 
 export const ownedDiscoverBook = (book) =>
   book?.library?.ebook?.state === 'available' || book?.library?.audiobook?.state === 'available';
@@ -224,7 +251,7 @@ export async function searchAuthors(q, { limit = 12 } = {}) {
   const query = String(q || '').trim();
   if (!query) return [];
   return cached(`ol:authors:${query.toLowerCase()}:${limit}`, 10 * 60e3, async () => {
-    const d = await fetchJson(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`, { headers: UA }, 20000);
+    const d = await olFetch(`${OL}/search/authors.json?q=${encodeURIComponent(query)}&limit=${limit}`);
     return (d.docs || []).map((a) => ({
       foreignId: String(a.key || '').replace(/^\/authors\//, ''),
       name: a.name || 'Unknown',

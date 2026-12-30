@@ -1,6 +1,7 @@
 // Hardcover GraphQL catalog: search, discover rows, shelves, book and edition details
+import * as limit from './hardcover-limit.mjs';
 import { state } from './store.mjs';
-import { cached, cancelled, isBackground, laneOf, langName, priorityQueue, stripHtml, UserError } from './util.mjs';
+import { cached, cancelled, isBackground, laneOf, langName, logWarn, priorityQueue, stripHtml, UserError } from './util.mjs';
 
 const API = 'https://api.hardcover.app/v1/graphql';
 const UA = 'Leafarr/0.4 (book request manager)';
@@ -136,8 +137,7 @@ function keepCatalogBook(book, comicContext) {
 
 const keepBook = (book) => book && !isComicBook(book);
 
-const enqueue = priorityQueue({ gap: Number(process.env.HARDCOVER_BACKGROUND_GAP ?? 250) });
-let cooldownUntil = 0;
+const enqueue = priorityQueue();
 
 export const hardcoverEnabled = (conf = state.settings?.hardcover) =>
   !!conf && conf.enabled !== false && !!String(conf.apiToken || '').trim();
@@ -147,49 +147,83 @@ const tokenOf = (conf = state.settings?.hardcover) => {
   return raw.replace(/^Bearer\s+/i, '');
 };
 
+async function send(token, query, variables) {
+  try {
+    return await fetch(API, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+        'user-agent': UA,
+      },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch {
+    throw new UserError('hardcover_unreachable');
+  }
+}
+
+async function readData(r) {
+  if (r.status === 401 || r.status === 403) throw new UserError('hardcover_bad_key');
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d) throw new UserError('hardcover_error', { status: r.status });
+  if (d.error === 'invalid_token' || d.error === 'insufficient_scope') throw new UserError('hardcover_bad_key');
+  if (d.errors?.length) throw new UserError('hardcover_error', { message: d.errors[0].message });
+  return d.data;
+}
+
+// Interactive requests go straight out. Background requests wait for spare budget outside the queue
+// and retry after a 429, so they never hold up an interactive request while waiting.
 async function gql(query, variables = {}, conf = state.settings?.hardcover) {
   const token = tokenOf(conf);
   if (!token) throw new UserError('hardcover_not_configured');
   const ctx = laneOf();
-  return enqueue(async () => {
+  const shared = token === tokenOf();
+  if (shared) limit.useOwner(token);
+  let warned = false;
+  for (;;) {
     if (isBackground(ctx)) {
       if (ctx.signal?.aborted) throw cancelled();
-      if (Date.now() < cooldownUntil) throw new UserError('hardcover_rate_limited');
+      if (limit.dailyExhausted()) throw new UserError('hardcover_rate_limited', { window: 'daily' });
+      if (limit.gaveUp()) throw new UserError('hardcover_rate_limited');
+      const wait = limit.backgroundWait();
+      if (wait > 0) { await limit.pause(wait, ctx); continue; }
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let r;
-      try {
-        r = await fetch(API, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${token}`,
-            'user-agent': UA,
-          },
-          body: JSON.stringify({ query, variables }),
-          signal: AbortSignal.timeout(20000),
-        });
-      } catch {
-        throw new UserError('hardcover_unreachable');
-      }
-      if (r.status === 429) {
-        if (isBackground(ctx)) {
-          cooldownUntil = Date.now() + 60e3;
-          throw new UserError('hardcover_rate_limited');
+    const out = await enqueue(async () => {
+      if (isBackground(ctx)) {
+        if (ctx.signal?.aborted) throw cancelled();
+        if (limit.gaveUp() || limit.dailyExhausted() || limit.backgroundWait() > 0) return { again: true };
+        limit.spend(true);
+        const r = await send(token, query, variables);
+        limit.observe(r.headers);
+        if (r.status !== 429) {
+          if (r.ok) limit.succeeded();
+          return { data: await readData(r) };
         }
-        const wait = Math.min(8, Number(r.headers.get('retry-after')) || 1 + attempt);
-        await new Promise((ok) => setTimeout(ok, wait * 1000));
-        continue;
+        if (!limit.throttled(r.headers)) throw new UserError('hardcover_rate_limited', limit.dailyExhausted() ? { window: 'daily' } : {});
+        return { throttled: true };
       }
-      if (r.status === 401 || r.status === 403) throw new UserError('hardcover_bad_key');
-      const d = await r.json().catch(() => null);
-      if (!r.ok || !d) throw new UserError('hardcover_error', { status: r.status });
-      if (d.error === 'invalid_token' || d.error === 'insufficient_scope') throw new UserError('hardcover_bad_key');
-      if (d.errors?.length) throw new UserError('hardcover_error', { message: d.errors[0].message });
-      return d.data;
-    }
-    throw new UserError('hardcover_rate_limited');
-  });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (shared) limit.spend(false);
+        const r = await send(token, query, variables);
+        if (shared) limit.observe(r.headers);
+        if (shared && r.ok) limit.succeeded();
+        if (r.status === 429) {
+          if (shared) limit.throttled(r.headers, { background: false });
+          const wait = Math.min(8, Number(r.headers.get('retry-after')) || 1 + attempt);
+          await new Promise((ok) => setTimeout(ok, wait * 1000));
+          continue;
+        }
+        return { data: await readData(r) };
+      }
+      throw new UserError('hardcover_rate_limited');
+    });
+    if (out.again) continue;
+    if (!out.throttled) return out.data;
+    if (!warned) logWarn('Hardcover rate limit reached; background work will wait and continue');
+    warned = true;
+  }
 }
 
 const coverOf = (img) => img?.url || img?.image?.url || '';
@@ -685,9 +719,9 @@ export async function authorBooks(id, { limit = 200 } = {}) {
   });
 }
 
-// Single-request lookups for the library wizard. Several searches share one request when Hardcover allows it.
+// Single-request lookups for the library wizard. Hardcover charges every search in a request
+// against the same small burst limit, so each search is sent on its own.
 const LOOKUP_TYPES = { author: 'Author', title: 'Book', series: 'Series' };
-let batchLookups = true;
 
 function seriesDoc(d) {
   return {
@@ -708,23 +742,10 @@ function lookupHits(kind, result) {
   return docs.map(fromSearchDoc).filter((b) => /^HC\d+$/.test(b.id) && (b.authors || []).length && keepBook(b));
 }
 
-async function lookupRequest(kind, queries) {
-  const vars = { n: 8 };
-  queries.forEach((q, i) => { vars[`q${i}`] = q; });
-  const decl = queries.map((_, i) => `$q${i}: String!`).join(', ');
-  const body = queries.map((_, i) => `s${i}: search(query: $q${i}, query_type: "${LOOKUP_TYPES[kind]}", per_page: $n, page: 1) { results }`).join('\n');
-  const data = await gql(`query($n: Int!, ${decl}) { ${body} }`, vars);
-  return queries.map((_, i) => lookupHits(kind, data[`s${i}`]?.results));
-}
-
-export async function lookupMany(kind, queries) {
-  if (queries.length > 1 && batchLookups) {
-    try { return await lookupRequest(kind, queries); } catch (e) {
-      if (e.code !== 'hardcover_error') throw e;
-      batchLookups = false;
-    }
-  }
-  const out = [];
-  for (const q of queries) out.push((await lookupRequest(kind, [q]))[0]);
-  return out;
+export async function lookup(kind, q) {
+  const data = await gql(
+    `query($q: String!, $n: Int!) { search(query: $q, query_type: "${LOOKUP_TYPES[kind]}", per_page: $n, page: 1) { results } }`,
+    { q, n: 8 },
+  );
+  return lookupHits(kind, data.search?.results);
 }

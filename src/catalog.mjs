@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { state } from './store.mjs';
 import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } from './util.mjs';
 import * as hardcover from './hardcover.mjs';
+import { backoffUntil, forgive } from './hardcover-limit.mjs';
 import { isComicBook } from './hardcover.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
@@ -142,18 +143,16 @@ export async function discoverRow(id, limit) {
   return subjectBooks(id, { limit, row: true });
 }
 
-// Cheap wizard lookups: one search per query, batched where the catalog allows it.
-export async function lookupMany(kind, queries) {
-  if (hardcover.hardcoverEnabled()) return hardcover.lookupMany(kind, queries);
-  const out = [];
-  for (const q of queries) {
-    if (kind === 'author') out.push(await searchAuthors(q, { limit: 8 }));
-    else if (kind === 'title') out.push(await searchCatalog(q, { limit: 8 }));
-    else out.push([]);
-  }
-  return out;
+// Cheap wizard lookup: one search per query.
+export async function lookupOne(kind, q) {
+  if (hardcover.hardcoverEnabled()) return hardcover.lookup(kind, q);
+  if (kind === 'author') return searchAuthors(q, { limit: 8 });
+  if (kind === 'title') return searchCatalog(q, { limit: 8 });
+  return [];
 }
-export const lookupBatchSize = () => (hardcover.hardcoverEnabled() ? 5 : 1);
+// When background catalog work will resume after being rate limited, or 0.
+export const catalogBackoffUntil = () => (hardcover.hardcoverEnabled() ? backoffUntil() : 0);
+export const retryCatalog = () => forgive();
 export const canMatchSeries = () => hardcover.hardcoverEnabled();
 
 export const ownedDiscoverBook = (book) =>

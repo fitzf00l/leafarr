@@ -1079,6 +1079,7 @@ const matchingNow = () => wizardScan?.matching?.state === 'running';
 
 function matchLabel(m) {
   const catalog = config.catalog || status.catalog || 'the catalog';
+  if (m.retryAt) return `${catalog} is rate limiting requests. Matching will continue shortly… ${m.done} of ${m.total}`;
   return m.total ? `Matching with ${catalog}… ${m.done} of ${m.total}` : 'Checking the library folder…';
 }
 

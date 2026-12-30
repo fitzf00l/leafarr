@@ -1,5 +1,5 @@
 // Scan the ebook and audiobook folders, match authors and series, and record titles the user already owns
-import { canMatchSeries, catalogId, getAuthor, getSeries, lookupBatchSize, lookupMany, validAuthorId, validSeriesId } from './catalog.mjs';
+import { canMatchSeries, catalogBackoffUntil, catalogId, getAuthor, getSeries, lookupOne, retryCatalog, validAuthorId, validSeriesId } from './catalog.mjs';
 import { diskCache } from './disk-cache.mjs';
 import { libraryIndex, peekLibraryIndex, refreshLibraryIndex } from './library-index.mjs';
 import { AUDIOBOOK_DIR, LIBRARY_DIR, save, state } from './store.mjs';
@@ -73,14 +73,11 @@ const LOOKUPS = {
 
 const known = (kind, item) => matches.get(LOOKUPS[kind].key(item));
 
-async function lookup(kind, items) {
+async function lookup(kind, item) {
   const spec = LOOKUPS[kind];
-  const results = await lookupMany(kind, items.map(spec.query));
-  return items.map((item, i) => {
-    const value = spec.pick(item, results[i] || []);
-    matches.set(spec.key(item), value);
-    return value;
-  });
+  const value = spec.pick(item, (await lookupOne(kind, spec.query(item))) || []);
+  matches.set(spec.key(item), value);
+  return value;
 }
 
 function matchesById(kind) {
@@ -257,12 +254,10 @@ function pendingLookups(kind, items, cap) {
 }
 
 async function runLookups(kind, todo, job) {
-  const size = lookupBatchSize();
-  for (let i = 0; i < todo.length; i += size) {
+  for (const item of todo) {
     if (job.matching.state !== 'running') return;
-    const batch = todo.slice(i, i + size);
-    await lookup(kind, batch);
-    job.matching.done += batch.length;
+    await lookup(kind, item);
+    job.matching.done += 1;
     job.matching.revision += 1;
   }
 }
@@ -300,7 +295,7 @@ async function matchGroups(job) {
   m.revision += 1;
 }
 
-const idle = () => ({ state: 'idle', revision: 0, done: 0, total: 0, error: null });
+const idle = () => ({ state: 'idle', revision: 0, done: 0, total: 0, error: null, retryAt: null });
 
 function newJob(index) {
   const current = { matching: { ...idle(), state: 'running' }, controller: new AbortController() };
@@ -312,7 +307,14 @@ function jobView(current = job) {
   if (!current) return { matching: idle() };
   const result = scanResult(current.index, current.grouped, true, current.titles);
   for (const row of [...result.authors, ...result.series]) delete row.books;
-  return { ...result, matching: { ...current.matching } };
+  const m = current.matching;
+  const until = m.state === 'running' ? catalogBackoffUntil() : 0;
+  const retryAt = until ? new Date(until).toISOString() : null;
+  if (retryAt !== m.retryAt) {
+    m.retryAt = retryAt;
+    m.revision += 1;
+  }
+  return { ...result, matching: { ...m } };
 }
 
 export async function scanLibrary({ matchCatalog = true } = {}) {
@@ -338,6 +340,7 @@ export function startScan() {
         current.matching.state = 'done';
         return jobView();
       }
+      retryCatalog();
       current.finished = background(async () => {
         if (stale) {
           const fresh = await refreshLibraryIndex();
@@ -362,6 +365,7 @@ export async function cancelScan() {
   if (starting) await starting.catch(() => {});
   if (job?.matching.state === 'running') {
     job.matching.state = 'cancelled';
+    job.matching.retryAt = null;
     job.matching.revision += 1;
     job.controller.abort();
   }
@@ -482,21 +486,16 @@ async function recordSeries(user, item, ctx) {
 // Fill in catalog ids for owned items that were saved before they were matched.
 async function matchLater(list) {
   const lib = ensureLibraryState();
-  const size = lookupBatchSize();
   for (const kind of ['author', 'series']) {
     const items = list.filter((x) => x.kind === kind).slice(0, kind === 'author' ? AUTHOR_LIMIT : LOOKUP_LIMIT);
-    for (let i = 0; i < items.length; i += size) {
-      const batch = items.slice(i, i + size);
-      const found = await lookup(kind, batch);
-      batch.forEach((item, j) => {
-        const hit = found[j];
-        const rows = kind === 'author' ? lib.authors : lib.series;
-        const row = hit && rows.find((x) => !x.id && x.name === item.name);
-        if (!row) return;
-        row.id = hit.foreignId || hit.id;
-        row.name = hit.name || row.name;
-        if (kind === 'series') row.author = hit.author || row.author;
-      });
+    for (const item of items) {
+      const hit = await lookup(kind, item);
+      const rows = kind === 'author' ? lib.authors : lib.series;
+      const row = hit && rows.find((x) => !x.id && x.name === item.name);
+      if (!row) continue;
+      row.id = hit.foreignId || hit.id;
+      row.name = hit.name || row.name;
+      if (kind === 'series') row.author = hit.author || row.author;
       await save.library();
     }
   }

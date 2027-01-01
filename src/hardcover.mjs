@@ -1,5 +1,6 @@
 // Hardcover GraphQL catalog: search, discover rows, shelves, book and edition details
 import * as limit from './hardcover-limit.mjs';
+import { publisherNameMatches } from './discover-filters.mjs';
 import { state } from './store.mjs';
 import { cached, cancelled, isBackground, laneOf, langName, logWarn, priorityQueue, stripHtml, UserError } from './util.mjs';
 
@@ -45,6 +46,7 @@ const BOOK_CORE = `
   book_category_id cached_image cached_contributors cached_featured_series cached_tags
   default_physical_edition { isbn_13 isbn_10 publisher { name } }
   default_ebook_edition { isbn_13 isbn_10 publisher { name } }
+  default_audio_edition { id }
 `;
 const BOOK_FIELDS = `${BOOK_CORE}
   editions(limit: 6, order_by: { users_count: desc }) { isbn_13 isbn_10 publisher { name } }
@@ -58,6 +60,7 @@ const BOOK_ROW_FIELDS = `
   book_category_id cached_image cached_contributors cached_featured_series cached_tags
   default_physical_edition { isbn_13 isbn_10 publisher { name } }
   default_ebook_edition { isbn_13 isbn_10 publisher { name } }
+  default_audio_edition { id }
 `;
 const COMIC_LABEL = /\b(comic books?|graphic novels?|manga|manhwa|manhua|webcomics?|strips)\b|comics?\s*&\s*graphic novels?/i;
 const COMIC_WEAK = /\bcomics?\b/i;
@@ -277,6 +280,8 @@ export function fromSearchDoc(d) {
     subjects: [...new Set([...(d.genres || []), ...(d.tags || [])])].slice(0, 12),
     rating: d.rating || null,
     ratingsCount: d.ratings_count || 0,
+    ebook: !!(d.default_ebook_edition || d.default_ebook_edition_id),
+    audiobook: !!(d.default_audio_edition || d.default_audio_edition_id),
     slug: d.slug || '',
     hardcover: true,
   };
@@ -301,6 +306,8 @@ export function fromBook(book) {
     subjects: tagsOf(book),
     rating: book.rating || null,
     ratingsCount: book.ratings_count || 0,
+    ebook: !!(book.default_ebook_edition || book.default_ebook_edition_id),
+    audiobook: !!(book.default_audio_edition || book.default_audio_edition_id),
     slug: book.slug || '',
     hardcover: true,
   };
@@ -352,23 +359,71 @@ async function booksByIds(ids, fields = BOOK_LIST_FIELDS) {
   return list.map((id) => byId.get(id)).filter(keepBook);
 }
 
-export async function trendingBooks({ limit = 18 } = {}) {
-  return cached(`hc:trending:${limit}`, 30 * 60e3, async () => {
-    const want = Math.min(100, limit + 12);
+const filterCacheKey = (filters = {}) => [
+  filters.from || '',
+  filters.to || '',
+  String(filters.publisher || '').toLowerCase(),
+  filters.genre || '',
+].join('|');
+
+const catalogFiltersOn = (filters = {}) =>
+  !!(filters.from || filters.to || filters.publisher || filters.genre);
+
+const gqlSafe = (value) => String(value || '').replace(/[^a-zA-Z0-9 .,&'+-]/g, '').slice(0, 80);
+
+function hardcoverFilterWhere(filters = {}) {
+  let extra = '';
+  const year = [];
+  if (filters.from) year.push(`_gte: ${Number(String(filters.from).slice(0, 4))}`);
+  if (filters.to) year.push(`_lte: ${Number(String(filters.to).slice(0, 4))}`);
+  if (year.length) extra += `, release_year: {${year.join(', ')}}`;
+  const publisher = gqlSafe(filters.publisher);
+  if (publisher) {
+    extra += `, _or: [{ default_ebook_edition: { publisher: { name: { _ilike: "%${publisher}%" } } } }, { default_physical_edition: { publisher: { name: { _ilike: "%${publisher}%" } } } }, { default_audio_edition: { publisher: { name: { _ilike: "%${publisher}%" } } } }]`;
+  }
+  return extra;
+}
+
+export async function trendingBooks({ limit = 18, filters } = {}) {
+  const filtered = catalogFiltersOn(filters);
+  return cached(`hc:trending:${limit}:${filtered ? filterCacheKey(filters) : ''}`, 30 * 60e3, async () => {
+    const want = filtered ? 100 : Math.min(100, limit + 12);
     const data = await gql('query { books_trending(duration: week, limit: 100) { ids } }');
-    return (await booksByIds((data.books_trending?.ids || []).slice(0, want), BOOK_ROW_FIELDS)).slice(0, limit);
+    const books = await booksByIds((data.books_trending?.ids || []).slice(0, want), BOOK_ROW_FIELDS);
+    const kept = filtered ? books.filter((book) => matchesCatalogFilters(book, filters)) : books;
+    return kept.slice(0, limit);
   });
 }
 
-export async function subjectBooks(subject, { limit = 18, offset = 0, row = false } = {}) {
+function matchesCatalogFilters(book, filters = {}) {
+  const year = String(book.year || '').match(/\d{4}/)?.[0];
+  const start = year ? `${year}-01-01` : '';
+  const end = year ? `${year}-12-31` : '';
+  if ((filters.from || filters.to) && !year) return false;
+  if (filters.from && end < filters.from) return false;
+  if (filters.to && start > filters.to) return false;
+  const publisher = String(filters.publisher || '').toLowerCase();
+  if (publisher && !(book.publishers || []).some((name) => publisherNameMatches(name, publisher))) return false;
+  if (filters.genre) {
+    const want = (GENRE_NAMES[filters.genre] || filters.genre.replace(/_/g, ' ')).toLowerCase();
+    const slug = (GENRE_SLUGS[filters.genre] || filters.genre).replace(/-/g, ' ');
+    const labels = (book.subjects || []).map((s) => String(s).toLowerCase());
+    if (!labels.some((s) => s === want || s.includes(want) || s.includes(slug))) return false;
+  }
+  return true;
+}
+
+export async function subjectBooks(subject, { limit = 18, offset = 0, row = false, filters } = {}) {
   const slug = GENRE_SLUGS[subject] || String(subject || '').trim().toLowerCase().replace(/_/g, '-');
   const want = (GENRE_NAMES[subject] || slug.replace(/-/g, ' ')).toLowerCase();
   if (!slug) return [];
   const start = Math.max(0, Number(offset) || 0);
-  return cached(`hc:subject:${slug}:${limit}:${start}:${row ? 'row' : 'full'}`, 30 * 60e3, async () => {
+  const filtered = catalogFiltersOn(filters);
+  return cached(`hc:subject:${slug}:${limit}:${start}:${row ? 'row' : 'full'}:${filtered ? filterCacheKey(filters) : ''}`, 30 * 60e3, async () => {
     const kept = [];
     const seen = new Set();
     const pageSize = Math.min(100, Math.max(40, row ? limit + 12 : limit));
+    const extra = filtered ? hardcoverFilterWhere(filters) : '';
     const picked = () => {
       const tagged = kept.filter((b) => (b.subjects || []).some((s) => String(s).toLowerCase() === want || String(s).toLowerCase().includes(want)));
       return tagged.length >= Math.min(6, limit) ? tagged : kept;
@@ -378,7 +433,7 @@ export async function subjectBooks(subject, { limit = 18, offset = 0, row = fals
       const data = await gql(
         `query($slug: String!, $n: Int!, $offset: Int!) {
           books(
-            where: { book_status_id: {_eq: 1}, book_category_id: {_neq: 4}, taggings: { tag: { slug: {_eq: $slug} } } }
+            where: { book_status_id: {_eq: 1}, book_category_id: {_neq: 4}, taggings: { tag: { slug: {_eq: $slug} } }${extra} }
             order_by: { users_count: desc }
             limit: $n
             offset: $offset
@@ -400,7 +455,8 @@ export async function subjectBooks(subject, { limit = 18, offset = 0, row = fals
   });
 }
 
-async function shelfBooks(statusId, limit) {
+async function shelfBooks(statusId, limit, filters) {
+  const filtered = catalogFiltersOn(filters);
   const data = await gql(
     `query($status: Int!, $n: Int!) {
       me {
@@ -409,10 +465,11 @@ async function shelfBooks(statusId, limit) {
         }
       }
     }`,
-    { status: statusId, n: Math.min(200, limit + 10) },
+    { status: statusId, n: Math.min(200, filtered ? Math.max(limit + 10, limit * 2) : limit + 10) },
   );
   const me = Array.isArray(data.me) ? data.me[0] : data.me;
-  return (me?.user_books || []).filter((row) => row.book).map((row) => fromBook(row.book)).filter((b) => b.id && keepBook(b)).slice(0, limit);
+  const books = (me?.user_books || []).filter((row) => row.book).map((row) => fromBook(row.book)).filter((b) => b.id && keepBook(b));
+  return (filtered ? books.filter((book) => matchesCatalogFilters(book, filters)) : books).slice(0, limit);
 }
 
 export const SHELVES = [
@@ -420,10 +477,36 @@ export const SHELVES = [
   { id: 'currently-reading', title: 'Currently reading', status: 2 },
 ];
 
-export async function shelfRow(id, limit) {
+export async function shelfRow(id, limit, filters) {
   const shelf = SHELVES.find((x) => x.id === id);
   if (!shelf) return [];
-  return cached(`hc:shelf:${shelf.status}:${limit}`, 10 * 60e3, () => shelfBooks(shelf.status, limit));
+  const filtered = catalogFiltersOn(filters);
+  return cached(`hc:shelf:${shelf.status}:${limit}:${filtered ? filterCacheKey(filters) : ''}`, 10 * 60e3, () => shelfBooks(shelf.status, limit, filters));
+}
+
+export async function readBookIds() {
+  if (!hardcoverEnabled()) return [];
+  return cached('hc:read-ids', 10 * 60e3, async () => {
+    const ids = [];
+    const page = 200;
+    for (let offset = 0; offset < 4000; offset += page) {
+      const data = await gql(
+        `query($n: Int!, $offset: Int!) {
+          me {
+            user_books(where: { status_id: { _eq: 3 } }, order_by: { updated_at: desc }, limit: $n, offset: $offset) {
+              book_id
+            }
+          }
+        }`,
+        { n: page, offset },
+      );
+      const me = Array.isArray(data.me) ? data.me[0] : data.me;
+      const rows = me?.user_books || [];
+      for (const row of rows) if (row?.book_id) ids.push(`HC${row.book_id}`);
+      if (rows.length < page) break;
+    }
+    return ids;
+  });
 }
 
 export async function getBook(id) {

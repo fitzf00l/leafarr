@@ -5,6 +5,7 @@ import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } f
 import * as hardcover from './hardcover.mjs';
 import { backoffUntil, forgive } from './hardcover-limit.mjs';
 import { isComicBook } from './hardcover.mjs';
+import { applyDiscoverFilters, catalogFiltersActive } from './discover-filters.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
 export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
@@ -17,7 +18,22 @@ export const catalogId = () => (hardcover.hardcoverEnabled()
 
 const OL = 'https://openlibrary.org';
 const UA = { 'User-Agent': 'Leafarr/0.4 (book request manager; +https://openlibrary.org)' };
-const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject';
+const SEARCH_FIELDS = 'key,title,author_name,author_key,cover_i,first_publish_year,isbn,language,series_name,series_position,number_of_pages_median,subject,publisher';
+const filterPart = (filters) => (catalogFiltersActive(filters)
+  ? `:${filters.from || ''}:${filters.to || ''}:${String(filters.publisher || '').toLowerCase()}:${filters.genre || ''}`
+  : '');
+
+function olYearQuery(filters = {}) {
+  if (!filters.from && !filters.to) return '';
+  const from = (filters.from || '0').slice(0, 4);
+  const to = (filters.to || '9999').slice(0, 4);
+  return ` first_publish_year:[${from} TO ${to}]`;
+}
+
+function olPublisherQuery(filters = {}) {
+  const publisher = String(filters.publisher || '').replace(/["\\]/g, '').trim();
+  return publisher ? ` publisher:"${publisher}"` : '';
+}
 
 export const GENRES = [
   { id: 'fantasy', name: 'Fantasy' },
@@ -54,6 +70,8 @@ function fromSearchDoc(d) {
     series: d.series_name?.[0] ? { title: d.series_name[0], seq: d.series_position?.[0] || '' } : null,
     pages: d.number_of_pages_median || null,
     subjects: (d.subject || []).slice(0, 8),
+    publisher: (d.publisher || [])[0] || '',
+    publishers: d.publisher || [],
   };
 }
 
@@ -97,50 +115,84 @@ export async function searchCatalog(q, { limit = 24 } = {}) {
   });
 }
 
-export async function subjectBooks(subject, { limit = 18, offset = 0, row = false } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit, offset, row });
+export async function subjectBooks(subject, { limit = 18, offset = 0, row = false, filters } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.subjectBooks(subject, { limit, offset, row, filters });
   const id = String(subject || '').trim().toLowerCase().replace(/\s+/g, '_');
   if (!id) return [];
   const start = Math.max(0, Number(offset) || 0);
-  return cached(`subject:${id}:${limit}:${start}`, 30 * 60e3, async () => {
-    const q = `subject:${id.replace(/_/g, ' ')}`;
-    const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${limit}&offset=${start}&fields=${SEARCH_FIELDS}`);
-    const items = (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b));
-    if (items.length) return items;
-    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${limit}&offset=${start}`);
-    return (fallback.works || []).map(fromSubjectWork).filter((b) => b.id && !isComicBook(b));
+  const filtered = catalogFiltersActive(filters);
+  const want = filtered ? Math.min(100, Math.max(limit, limit * 2)) : limit;
+  return cached(`subject:${id}:${want}:${start}${filterPart(filters)}`, 30 * 60e3, async () => {
+    const q = `subject:${id.replace(/_/g, ' ')}${olYearQuery(filters)}${olPublisherQuery(filters)}`;
+    const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${want}&offset=${start}&fields=${SEARCH_FIELDS}`);
+    const items = applyDiscoverFilters(
+      (d.docs || []).map(fromSearchDoc).filter((b) => /^OL\d+W$/.test(b.id) && !isComicBook(b)),
+      filters,
+      { rowId: id },
+    );
+    if (items.length) return items.slice(0, limit);
+    const fallback = await ol(`/subjects/${encodeURIComponent(id)}.json?limit=${want}&offset=${start}`);
+    return applyDiscoverFilters(
+      (fallback.works || []).map(fromSubjectWork).filter((b) => b.id && !isComicBook(b)),
+      filters,
+      { rowId: id },
+    ).slice(0, limit);
   });
 }
 
-export async function trendingBooks({ limit = 18 } = {}) {
-  if (hardcover.hardcoverEnabled()) return hardcover.trendingBooks({ limit });
-  return cached(`trending:${limit}`, 30 * 60e3, async () => {
-    const d = await ol(`/trending/daily.json?limit=${limit}`);
-    return (d.works || []).map((w) => fromSearchDoc({
+async function enrichOlBooks(books) {
+  const keys = [...new Set((books || []).map((b) => b.id).filter((id) => /^OL\d+W$/.test(id)))];
+  if (!keys.length) return books;
+  const q = `key:(${keys.map((id) => `/works/${id}`).join(' OR ')})`;
+  const d = await olFetch(`${OL}/search.json?q=${encodeURIComponent(q)}&limit=${keys.length}&fields=${SEARCH_FIELDS}`);
+  const byId = new Map((d.docs || []).map(fromSearchDoc).map((b) => [b.id, b]));
+  return books.map((book) => {
+    const extra = byId.get(book.id);
+    return extra ? { ...book, ...extra, cover: book.cover || extra.cover, authors: book.authors?.length ? book.authors : extra.authors } : book;
+  });
+}
+
+export async function trendingBooks({ limit = 18, filters } = {}) {
+  if (hardcover.hardcoverEnabled()) return hardcover.trendingBooks({ limit, filters });
+  const filtered = catalogFiltersActive(filters);
+  const want = filtered ? Math.min(100, Math.max(limit, limit * 2)) : limit;
+  return cached(`trending:${want}${filterPart(filters)}`, 30 * 60e3, async () => {
+    const d = await ol(`/trending/daily.json?limit=${want}`);
+    let items = (d.works || []).map((w) => fromSearchDoc({
       key: w.key, title: w.title, author_name: w.author_name, author_key: w.author_key,
-      cover_i: w.cover_i, first_publish_year: w.first_publish_year,
+      cover_i: w.cover_i, first_publish_year: w.first_publish_year, subject: w.subject,
+      ratings_average: w.ratings_average, ratings_count: w.ratings_count, format: w.format, ebook_count_i: w.ebook_count_i,
     })).filter((b) => b.id && !isComicBook(b));
+    if (filtered && (filters.genre || filters.publisher)) items = await enrichOlBooks(items);
+    return applyDiscoverFilters(items, filters, { rowId: 'trending' }).slice(0, limit);
   });
 }
 
-export function discoverPlan(genres) {
+export function discoverPlan(genres, filters) {
   const hc = hardcover.hardcoverEnabled();
   const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title })) : [];
   rows.push({ id: 'trending', title: hc ? 'Trending this week' : 'Trending today' });
-  for (const g of genres || []) {
+  const genre = filters?.genre || '';
+  const list = genre ? [genre] : (genres || []);
+  for (const g of list) {
     if (rows.some((r) => r.id === g)) continue;
     const meta = GENRES.find((x) => x.id === g) || { id: g, name: g.replace(/_/g, ' ') };
     rows.push({ id: meta.id, title: meta.name });
   }
-  return rows;
+  if (!genre) return rows;
+  return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id));
 }
 
 export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
 
-export async function discoverRow(id, limit) {
-  if (id === 'trending') return trendingBooks({ limit });
-  if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit) : [];
-  return subjectBooks(id, { limit, row: true });
+export async function discoverRow(id, limit, filters) {
+  if (id === 'trending') return trendingBooks({ limit, filters });
+  if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit, filters) : [];
+  return subjectBooks(id, { limit, row: true, filters });
+}
+
+export async function readDiscoverIds() {
+  return hardcover.hardcoverEnabled() ? hardcover.readBookIds() : [];
 }
 
 // Cheap wizard lookup: one search per query.

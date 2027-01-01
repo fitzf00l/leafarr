@@ -12,7 +12,7 @@ import {
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
-import { discoverAll, discoverOne, discoverRowList, shownRowItems } from './src/discover.mjs';
+import { discoverAll, discoverOne, discoverRowList, parseDiscoverFilters, shownRowItems } from './src/discover.mjs';
 import { flushDiskCaches } from './src/disk-cache.mjs';
 import {
   addOwned, cancelScan, finishWizard, libraryCounts, libraryStatus, ownedLibrary, scanLibrary, scanProgress, startScan,
@@ -279,12 +279,17 @@ route('GET', '/api/config', USER, () => ({
   catalog: catalogName(),
   chaptarr: chaptarrEnabled(),
   rowItems: shownRowItems(),
+  discoverFilters: {
+    hideRead: catalogName() === 'Hardcover',
+    genres: GENRES,
+  },
 }));
 const hideOwned = (url) => url.searchParams.get('hideOwned') === '1';
+const discoverFilters = (url) => parseDiscoverFilters(url.searchParams);
 const annotateRow = async (row) => (row.items ? { ...row, items: await annotate(row.items) } : row);
-route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url) })).map(annotateRow)));
-route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url) })).map(annotateRow)));
-route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url) })));
+route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
+route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
+route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url), filters: discoverFilters(url) })));
 route('GET', '/api/lists', USER, async () => {
   if (catalogName() !== 'Hardcover') return [];
   const rows = [await discoverOne('want-to-read'), await discoverOne('currently-reading')];

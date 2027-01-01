@@ -1,5 +1,7 @@
 // Discover rows served from the disk cache and refreshed in the background
 import { catalogId, discoverPlan, discoverRow, isShelf, readDiscoverIds } from './catalog.mjs';
+import { isRedditRow, mentionIndex, redditRow } from './reddit-mentions.mjs';
+import { redditBotEnabled } from './reddit-bot.mjs';
 import { applyDiscoverFilters, discoverFilterKey, discoverFiltersActive, parseDiscoverFilters } from './discover-filters.mjs';
 import { diskCache } from './disk-cache.mjs';
 import { state } from './store.mjs';
@@ -23,7 +25,16 @@ async function withReadFlags(items, hideRead) {
 async function fetchRow(id, limit, filters) {
   const items = await discoverRow(id, limit, filters);
   // Empty shelves are stored so they are not asked for on every visit.
-  if (!items.length && !isShelf(id)) throw Object.assign(new Error('empty_row'), { code: 'empty_row' });
+  if (!items.length && !isShelf(id)) {
+    if (isRedditRow(id) && redditBotEnabled()) {
+      const index = await mentionIndex();
+      if (index.source === 'pending' || index.source === 'empty') {
+        throw Object.assign(new Error('empty_row'), { code: 'empty_row' });
+      }
+    } else if (!isRedditRow(id)) {
+      throw Object.assign(new Error('empty_row'), { code: 'empty_row' });
+    }
+  }
   return items;
 }
 
@@ -37,7 +48,7 @@ function stored(row, limit, filters) {
 
 async function present(row, items, filters) {
   const flagged = await withReadFlags(items, filters.hideRead);
-  return applyDiscoverFilters(flagged, filters, { rowId: row.id });
+  return applyDiscoverFilters(flagged, filters, { rowId: redditRow(row.id)?.genre || row.id });
 }
 
 export async function discoverRowList({ hideOwned = false, filters } = {}) {

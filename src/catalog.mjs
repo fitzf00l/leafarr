@@ -1,11 +1,12 @@
 // Catalog facade: Hardcover when configured, otherwise Open Library
 import crypto from 'node:crypto';
 import { state } from './store.mjs';
-import { cached, fetchJson, isBackground, langName, priorityQueue, stripHtml } from './util.mjs';
+import { cached, cleanTitle, fetchJson, isBackground, langName, norm, priorityQueue, stripHtml } from './util.mjs';
 import * as hardcover from './hardcover.mjs';
 import { backoffUntil, forgive } from './hardcover-limit.mjs';
 import { isComicBook } from './hardcover.mjs';
 import { applyDiscoverFilters, catalogFiltersActive } from './discover-filters.mjs';
+import { isRedditRow, mentionedTitles, REDDIT_ROWS, redditRow } from './reddit-mentions.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
 export const validAuthorId = (id) => /^(OL\d+A|HC\d+)$/.test(String(id || ''));
@@ -172,6 +173,7 @@ export function discoverPlan(genres, filters) {
   const hc = hardcover.hardcoverEnabled();
   const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title })) : [];
   rows.push({ id: 'trending', title: hc ? 'Trending this week' : 'Trending today' });
+  for (const row of REDDIT_ROWS) rows.push({ id: row.id, title: row.title });
   const genre = filters?.genre || '';
   const list = genre ? [genre] : (genres || []);
   for (const g of list) {
@@ -180,7 +182,45 @@ export function discoverPlan(genres, filters) {
     rows.push({ id: meta.id, title: meta.name });
   }
   if (!genre) return rows;
-  return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id));
+  return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id) || redditRow(r.id)?.genre === genre);
+}
+
+async function matchMentionedBook(hit) {
+  const title = String(hit?.title || '').trim();
+  if (!title) return null;
+  const query = [title, hit.author].filter(Boolean).join(' ');
+  const books = await searchCatalog(query, { limit: 6 }).catch(() => []);
+  const want = norm(cleanTitle(title));
+  const author = norm(hit.author || '');
+  const scored = [];
+  for (const book of books) {
+    const got = norm(cleanTitle(book.title));
+    let score = 0;
+    if (got === want) score += 8;
+    else if (got.startsWith(want) || want.startsWith(got)) score += 4;
+    if (author && (book.authors || []).some((name) => {
+      const have = norm(name);
+      return have === author || have.includes(author) || author.includes(have);
+    })) score += 3;
+    if (score >= 4) scored.push({ book, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const match = scored[0]?.book;
+  return match ? { ...match, mentions: hit.mentions || 0 } : null;
+}
+
+async function redditBooks(id, limit, filters) {
+  const titles = await mentionedTitles(id, Math.max(limit * 2, 48));
+  const books = [];
+  const seen = new Set();
+  for (const hit of titles) {
+    if (books.length >= limit && !catalogFiltersActive(filters)) break;
+    const book = await matchMentionedBook(hit);
+    if (!book || seen.has(book.id) || isComicBook(book)) continue;
+    seen.add(book.id);
+    books.push(book);
+  }
+  return applyDiscoverFilters(books, filters, { rowId: redditRow(id)?.genre || id }).slice(0, limit);
 }
 
 export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
@@ -188,6 +228,7 @@ export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
 export async function discoverRow(id, limit, filters) {
   if (id === 'trending') return trendingBooks({ limit, filters });
   if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit, filters) : [];
+  if (isRedditRow(id)) return redditBooks(id, limit, filters);
   return subjectBooks(id, { limit, row: true, filters });
 }
 

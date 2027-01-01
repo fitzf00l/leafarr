@@ -42,6 +42,41 @@ let settingsTab = 'general';
 let hideOwned = localStorage.getItem('leafarr.hideOwned') === '1';
 let listMode = localStorage.getItem('leafarr.listMode') === '1';
 let discoverRowsCache = [];
+const DISCOVER_FILTERS_KEY = 'leafarr.discoverFilters';
+let discoverGenres = [];
+function loadDiscoverFilters() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DISCOVER_FILTERS_KEY) || '{}');
+    return {
+      from: String(saved.from || ''),
+      to: String(saved.to || ''),
+      publisher: String(saved.publisher || ''),
+      genre: String(saved.genre || ''),
+      hideRead: !!saved.hideRead,
+    };
+  } catch {
+    return { from: '', to: '', publisher: '', genre: '', hideRead: false };
+  }
+}
+let discoverFilters = loadDiscoverFilters();
+function saveDiscoverFilters() {
+  localStorage.setItem(DISCOVER_FILTERS_KEY, JSON.stringify(discoverFilters));
+}
+function discoverFiltersActive() {
+  return !!(discoverFilters.from || discoverFilters.to || discoverFilters.publisher || discoverFilters.genre || discoverFilters.hideRead);
+}
+function discoverFilterQuery(extra = {}) {
+  const params = new URLSearchParams();
+  if (discoverFilters.from) params.set('from', discoverFilters.from);
+  if (discoverFilters.to) params.set('to', discoverFilters.to);
+  if (discoverFilters.publisher) params.set('publisher', discoverFilters.publisher);
+  if (discoverFilters.genre) params.set('genre', discoverFilters.genre);
+  if (discoverFilters.hideRead && config.discoverFilters?.hideRead) params.set('hideRead', '1');
+  if (extra.id) params.set('id', extra.id);
+  if (extra.hideOwned) params.set('hideOwned', '1');
+  const q = params.toString();
+  return q ? `?${q}` : '';
+}
 
 const api = async (path, opts = {}) => {
   const method = String(opts.method || 'GET').toUpperCase();
@@ -278,8 +313,116 @@ function bindSetupBanner() {
   if (skip) skip.onclick = () => {
     sessionStorage.setItem('leafarr.wizardSkip', '1');
     if (status.library) status.library.offerWizard = false;
+    document.querySelector('.setup-banner')?.remove();
     drawDiscover();
   };
+}
+
+function discoverToolbarHtml() {
+  const hideRead = !!config.discoverFilters?.hideRead;
+  return `<div class="filters">
+    <button type="button" id="hide-owned" class="icon-btn${hideOwned ? ' active' : ''}" aria-pressed="${hideOwned ? 'true' : 'false'}" aria-label="Filter out books I already have" title="Filter out books I already have">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.2 7.2V18l-3.6 1.8v-7.6L4 5z"/>${hideOwned ? '<path d="M5 19 19 5"/>' : ''}</svg>
+    </button>
+    ${hideRead ? `<button type="button" id="hide-read" class="icon-btn${discoverFilters.hideRead ? ' active' : ''}" aria-pressed="${discoverFilters.hideRead ? 'true' : 'false'}" aria-label="Hide books I have already read" title="Hide books I have already read">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h10a3 3 0 0 1 3 3v12H8a3 3 0 0 0-3 3V5z"/><path d="M8 5v15"/>${discoverFilters.hideRead ? '<path d="M5 19 19 5"/>' : ''}</svg>
+    </button>` : ''}
+    ${viewToggleHtml()}
+  </div>`;
+}
+
+function discoverFiltersHtml() {
+  const genres = discoverGenres.length ? discoverGenres : (config.discoverFilters?.genres || []);
+  return `<form class="discover-filters" id="discover-filters">
+    <label>From<input name="from" type="date" value="${esc(discoverFilters.from)}"></label>
+    <label>To<input name="to" type="date" value="${esc(discoverFilters.to)}"></label>
+    <label>Publisher<input name="publisher" type="text" value="${esc(discoverFilters.publisher)}" placeholder="Any publisher" autocomplete="off"></label>
+    <label>Genre<select name="genre"><option value="">Any genre</option>${genres.map((g) => `<option value="${esc(g.id)}" ${discoverFilters.genre === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>
+    <button type="button" class="btn secondary" id="discover-clear">Clear</button>
+  </form>`;
+}
+
+function readDiscoverFilterForm(form) {
+  const data = new FormData(form);
+  discoverFilters = {
+    from: String(data.get('from') || ''),
+    to: String(data.get('to') || ''),
+    publisher: String(data.get('publisher') || '').trim(),
+    genre: String(data.get('genre') || ''),
+    hideRead: !!discoverFilters.hideRead,
+  };
+  saveDiscoverFilters();
+}
+
+function bindDiscoverFilters() {
+  const hideOwnedBtn = document.getElementById('hide-owned');
+  if (hideOwnedBtn) hideOwnedBtn.onclick = () => {
+    hideOwned = !hideOwned;
+    localStorage.setItem('leafarr.hideOwned', hideOwned ? '1' : '0');
+    drawDiscover();
+    if (hideOwned) fillOwnedRows();
+  };
+  const hideRead = document.getElementById('hide-read');
+  if (hideRead) hideRead.onclick = () => {
+    discoverFilters.hideRead = !discoverFilters.hideRead;
+    saveDiscoverFilters();
+    discoverRowsCache = [];
+    renderDiscover();
+  };
+  const form = document.getElementById('discover-filters');
+  if (!form) return;
+  const apply = () => {
+    const before = JSON.stringify(discoverFilters);
+    readDiscoverFilterForm(form);
+    if (JSON.stringify(discoverFilters) === before) return;
+    discoverRowsCache = [];
+    renderDiscover();
+  };
+  const dateReady = (value) => !value || Number(String(value).slice(0, 4)) >= 1000;
+  form.onchange = (e) => {
+    if ((e.target?.name === 'from' || e.target?.name === 'to') && (!dateReady(form.from.value) || !dateReady(form.to.value))) return;
+    apply();
+  };
+  form.addEventListener('focusout', (e) => {
+    if (e.target?.name === 'from' || e.target?.name === 'to') apply();
+  });
+  form.onsubmit = (e) => { e.preventDefault(); apply(); };
+  document.getElementById('discover-clear').onclick = () => {
+    discoverFilters = { from: '', to: '', publisher: '', genre: '', hideRead: !!discoverFilters.hideRead };
+    saveDiscoverFilters();
+    form.from.value = '';
+    form.to.value = '';
+    form.publisher.value = '';
+    form.genre.value = '';
+    discoverRowsCache = [];
+    renderDiscover();
+  };
+}
+
+function discoverShellHtml(rowsHtmlText) {
+  return `${sessionStorage.getItem('leafarr.wizardSkip') === '1' ? '' : setupBanner()}${discoverToolbarHtml()}${discoverFiltersHtml()}<div id="discover-rows">${rowsHtmlText}</div>`;
+}
+
+function ensureDiscoverShell() {
+  if (document.getElementById('discover-filters') && document.getElementById('discover-rows') && document.getElementById('hide-owned')) return;
+  view.innerHTML = discoverShellHtml('<p class="muted">Loading catalog…</p>');
+  bindDiscoverFilters();
+  bindSetupBanner();
+}
+
+function syncDiscoverToolbar() {
+  const hideOwnedBtn = document.getElementById('hide-owned');
+  if (hideOwnedBtn) {
+    hideOwnedBtn.classList.toggle('active', hideOwned);
+    hideOwnedBtn.setAttribute('aria-pressed', hideOwned ? 'true' : 'false');
+    hideOwnedBtn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.2 7.2V18l-3.6 1.8v-7.6L4 5z"/>${hideOwned ? '<path d="M5 19 19 5"/>' : ''}</svg>`;
+  }
+  const hideRead = document.getElementById('hide-read');
+  if (hideRead) {
+    hideRead.classList.toggle('active', discoverFilters.hideRead);
+    hideRead.setAttribute('aria-pressed', discoverFilters.hideRead ? 'true' : 'false');
+    hideRead.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h10a3 3 0 0 1 3 3v12H8a3 3 0 0 0-3 3V5z"/><path d="M8 5v15"/>${discoverFilters.hideRead ? '<path d="M5 19 19 5"/>' : ''}</svg>`;
+  }
 }
 
 function drawDiscover() {
@@ -288,33 +431,25 @@ function drawDiscover() {
     ...r,
     items: r.loading ? [] : (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
   }));
-  view.innerHTML = `${sessionStorage.getItem('leafarr.wizardSkip') === '1' ? '' : setupBanner()}<div class="filters">
-    <button type="button" id="hide-owned" class="icon-btn${hideOwned ? ' active' : ''}" aria-pressed="${hideOwned ? 'true' : 'false'}" aria-label="Filter out books I already have" title="Filter out books I already have">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.2 7.2V18l-3.6 1.8v-7.6L4 5z"/>${hideOwned ? '<path d="M5 19 19 5"/>' : ''}</svg>
-    </button>
-    ${viewToggleHtml()}
-  </div>` + (rows.length ? rowsHtml(rows) : '<p class="muted">Nothing to discover yet.</p>');
-  document.getElementById('hide-owned').onclick = () => {
-    hideOwned = !hideOwned;
-    localStorage.setItem('leafarr.hideOwned', hideOwned ? '1' : '0');
-    drawDiscover();
-    if (hideOwned) fillOwnedRows();
-  };
+  const empty = discoverFiltersActive() ? 'No books match these filters.' : 'Nothing to discover yet.';
+  ensureDiscoverShell();
+  syncDiscoverToolbar();
+  const box = document.getElementById('discover-rows');
+  if (box) box.innerHTML = rows.length ? rowsHtml(rows) : `<p class="muted">${empty}</p>`;
   bindViewToggle(drawDiscover);
-  bindSetupBanner();
 }
 
 let discoverRun = 0;
 let discoverOpen = false;
 let discoverQueue = Promise.resolve();
-const rowUrl = (id, wide) => `/api/discover/row?id=${encodeURIComponent(id)}${wide ? '&hideOwned=1' : ''}`;
+const rowUrl = (id, wide) => `/api/discover/row${discoverFilterQuery({ id, hideOwned: wide })}`;
 
 function loadDiscoverRows(run, ids, wide) {
   const job = discoverQueue.then(async () => {
     for (const id of ids) {
       if (run !== discoverRun || !discoverOpen) return;
       const before = discoverRowsCache.find((r) => r.id === id);
-      if (wide && (!hideOwned || before?.wide)) continue;
+      if (wide && ((!hideOwned && !discoverFiltersActive()) || before?.wide)) continue;
       let row;
       try { row = await api(rowUrl(id, wide)); } catch (err) {
         if (err.code === 'unauthorized') throw err;
@@ -336,7 +471,7 @@ function loadDiscoverRows(run, ids, wide) {
 async function fillOwnedRows() {
   const limit = Number(config.rowItems) || 36;
   const ids = discoverRowsCache
-    .filter((r) => !r.loading && !r.wide && r.items?.length >= limit && r.items.some(ownedBook))
+    .filter((r) => !r.loading && !r.wide && r.items?.length && ((hideOwned && r.items.some(ownedBook)) || (discoverFiltersActive() && r.items.length < limit)))
     .map((r) => r.id);
   if (ids.length) await loadDiscoverRows(discoverRun, ids, true).catch(() => {});
 }
@@ -344,9 +479,17 @@ async function fillOwnedRows() {
 async function renderDiscover() {
   const run = ++discoverRun;
   discoverOpen = true;
+  if (!discoverGenres.length) discoverGenres = await api('/api/genres').catch(() => []);
+  if (run !== discoverRun || !discoverOpen) return;
   if (discoverRowsCache.length) drawDiscover();
-  else view.innerHTML = `<p class="muted">Loading catalog…</p>`;
-  const list = await api('/api/discover/rows');
+  else if (document.getElementById('discover-rows')) {
+    document.getElementById('discover-rows').innerHTML = '<p class="muted">Loading catalog…</p>';
+  } else {
+    view.innerHTML = discoverShellHtml('<p class="muted">Loading catalog…</p>');
+    bindDiscoverFilters();
+    bindSetupBanner();
+  }
+  const list = await api(`/api/discover/rows${discoverFilterQuery()}`);
   if (run !== discoverRun || !discoverOpen) return;
   discoverRowsCache = list.map((r) => (r.items ? r : { ...r, items: [], loading: true }));
   drawDiscover();
@@ -354,10 +497,12 @@ async function renderDiscover() {
   if (run !== discoverRun || !discoverOpen) return;
   const failed = discoverRowsCache.find((r) => r.error);
   if (failed && !discoverRowsCache.some((r) => r.items?.length)) {
-    view.innerHTML = `<p class="err">${esc(failed.error)}</p>`;
+    view.innerHTML = discoverShellHtml(`<p class="err">${esc(failed.error)}</p>`);
+    bindDiscoverFilters();
+    bindSetupBanner();
     return;
   }
-  if (hideOwned) await fillOwnedRows();
+  if (hideOwned || discoverFiltersActive()) await fillOwnedRows();
 }
 
 let listsCache = null;

@@ -6,6 +6,7 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 
 - Discover and search Hardcover: covers, authors, series, ratings, editions, ISBN, plus Want to Read and Currently Reading shelves
 - Discover can hide books already in the library and still fill each row with more titles
+- Discover filters for date range, publisher, and genre, and can hide books already marked Read on the connected Hardcover account
 - Book listings can switch between cover cards and a compact list
 - Comics, graphic novels, and manga are left out of search, Discover, lists, authors, and series, including comic-only authors
 - Open Library remains available when Hardcover is not configured

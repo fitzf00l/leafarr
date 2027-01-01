@@ -949,12 +949,23 @@ async function renderSettings() {
         <button class="btn secondary" type="button" id="test-hardcover">Test</button> <span id="hardcover-test"></span>
       </div>
       <div class="panel" data-pane="reddit" ${settingsTab === 'reddit' ? '' : 'hidden'}><h2>Reddit</h2>
+        <div class="guide" id="reddit-setup-guide">
+          <h3>Create a Reddit client id and secret</h3>
+          <ol>
+            <li>Reddit requires approval before a new app can use the Data API. Read the <a href="https://support.reddithelp.com/hc/en-us/articles/42728983564564-Responsible-Builder-Policy" target="_blank" rel="noopener">Responsible Builder Policy</a>, then <a href="https://support.reddithelp.com/hc/en-us/requests/new?ticket_form_id=14868593862164" target="_blank" rel="noopener">request Data API access</a> if this Reddit account does not already have an approved app. Existing apps stay listed at <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener">reddit.com/prefs/apps</a>.</li>
+            <li>After Reddit approves the account, open <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener">reddit.com/prefs/apps</a> and click <strong>create another app…</strong> or <strong>are you a developer? create an app…</strong>.</li>
+            <li>Choose <strong>script</strong>. Leafarr runs on your own server and needs a client secret. A <strong>web app</strong> also gets a secret, and it works if you only paste the client id and secret. Do not choose <strong>installed app</strong>: Reddit does not give installed apps a secret. If you also fill in the optional username and password, the app must be a script.</li>
+            <li>Name the app Leafarr. Set the redirect URI to <code>http://localhost:8080</code>. Reddit requires this field even though Leafarr never uses a browser redirect.</li>
+            <li>Create the app. The client id is the short string under the app name. The secret is the value labeled <strong>secret</strong>. Keep the secret private.</li>
+            <li>Paste the client id and secret below, turn on reading, save, and click Test.</li>
+          </ol>
+        </div>
         <label class="check"><input type="checkbox" name="redditOn" ${s.reddit?.enabled ? 'checked' : ''}> Read r/Fantasy and r/printSF for Discover</label>
         ${field('redditClientId', 'Client id', s.reddit?.clientId || '')}
         ${field('redditClientSecret', s.reddit?.hasClientSecret ? 'Client secret (leave blank to keep)' : 'Client secret', '', 'password')}
         ${field('redditUser', 'Script username (optional)', s.reddit?.username || '')}
         ${field('redditPass', s.reddit?.hasPassword ? 'Script password (leave blank to keep)' : 'Script password (optional)', '', 'password')}
-        <p class="muted">Create a Reddit app, then paste its client id and secret. Leafarr reads public listings and comments through the official API and caches the mention counts.</p>
+        <p class="muted">Leafarr reads public listings and comments through the official API and caches the mention counts.</p>
         <button class="btn secondary" type="button" id="test-reddit">Test</button> <span id="reddit-test"></span>
       </div>
       <div class="panel" data-pane="chaptarr" ${settingsTab === 'chaptarr' ? '' : 'hidden'}><h2>Chaptarr</h2>

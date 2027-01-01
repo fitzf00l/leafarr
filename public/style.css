@@ -170,6 +170,13 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
 .panel h2 { margin-top: 0; }
+.guide { margin: 0 0 16px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; }
+.guide h3 { margin: 0 0 8px; font-size: 15px; }
+.guide ol { margin: 0; padding-left: 1.3em; }
+.guide li { margin: 0 0 8px; }
+.guide li:last-child { margin-bottom: 0; }
+.guide a { color: #c4b5fd; }
+.guide code { font-size: 13px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
 .muted { color: var(--muted); }

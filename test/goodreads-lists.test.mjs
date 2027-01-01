@@ -43,7 +43,6 @@ process.env.DATA_DIR = path.join(root, 'data');
 process.env.LIBRARY_DIR = path.join(root, 'library');
 process.env.AUDIOBOOK_DIR = path.join(root, 'audiobooks');
 process.env.HARDCOVER_ENABLED = 'false';
-process.env.REDDIT_MENTIONS_REFRESH = 'off';
 process.env.GOODREADS_FANTASY_URL = `http://127.0.0.1:${listPort}/fantasy`;
 process.env.GOODREADS_SCIFI_URL = `http://127.0.0.1:${listPort}/scifi`;
 process.env.DISCOVER_GENRES = 'fantasy,science_fiction';
@@ -84,7 +83,7 @@ test('parses Goodreads list titles and drops boxed sets', () => {
   assert.equal(parsed[0].author, 'Scott Lynch');
 });
 
-test('public Goodreads lists fill Discover without Reddit credentials', async () => {
+test('public Goodreads lists fill Discover fantasy and science fiction rows', async () => {
   const index = await refreshCommunityIndex();
   assert.equal(index.source, 'goodreads');
   assert.equal((await communityTitles('goodreads-fantasy'))[0].title, 'The Lies of Locke Lamora');
@@ -97,7 +96,7 @@ test('public Goodreads lists fill Discover without Reddit credentials', async ()
   assert.ok(scifi.some((book) => book.id === 'OL3W'));
 
   const filtered = await discover.discoverRowList({ filters: { genre: 'fantasy' } });
-  assert.deepEqual(filtered.map((row) => row.id), ['trending', 'reddit-fantasy', 'goodreads-fantasy', 'fantasy']);
+  assert.deepEqual(filtered.map((row) => row.id), ['trending', 'goodreads-fantasy', 'fantasy']);
 
   const dated = await discover.discoverOne('goodreads-fantasy', { filters: { from: '2007', to: '2007' } });
   assert.ok(dated.items.every((book) => book.year === 2007));

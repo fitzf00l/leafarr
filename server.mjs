@@ -12,6 +12,7 @@ import {
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
 import { mentionIndex } from './src/reddit-mentions.mjs';
+import { communityIndex } from './src/goodreads-lists.mjs';
 import { resetRedditBot, redditBotConfig, testRedditBot } from './src/reddit-bot.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
 import { discoverAll, discoverOne, discoverRowList, parseDiscoverFilters, shownRowItems } from './src/discover.mjs';
@@ -572,6 +573,7 @@ try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
 await startLibraryIndex();
 discoverRowList().catch(() => {});
 mentionIndex().catch(() => {});
+communityIndex().catch(() => {});
 server.listen(PORT, () => {
   log(`Leafarr ${VERSION} listening on port ${server.address().port}`);
   if (setupRequired()) log('Setup required: open the web interface and create the owner account');

@@ -7,7 +7,7 @@ Request ebooks and audiobooks. Hardcover (or Open Library if no Hardcover token 
 - Discover and search Hardcover: covers, authors, series, ratings, editions, ISBN, plus Want to Read and Currently Reading shelves
 - Discover can hide books already in the library and still fill each row with more titles
 - Discover filters for date range, publisher, and genre, and can hide books already marked Read on the connected Hardcover account
-- Discover rows for the books most mentioned on r/Fantasy and r/printSF, read by a Reddit bot through the official API and matched to the catalog so they can be requested
+- Discover rows for the books most mentioned on r/Fantasy and r/printSF when an existing Reddit app is configured, plus public Goodreads fantasy and science fiction lists that need no Reddit credentials. Both are matched to the catalog so they can be requested
 - Book listings can switch between cover cards and a compact list
 - Comics, graphic novels, and manga are left out of search, Discover, lists, authors, and series, including comic-only authors
 - Open Library remains available when Hardcover is not configured
@@ -56,14 +56,14 @@ Put downloads and the libraries on the same disk so torrents can be hardlinked.
 
 1. Create the owner account.
 2. Open **Library setup** to scan the ebook and audiobook folders, then add or monitor authors and series you already own.
-3. In **Settings**, add a Hardcover API token and connect Chaptarr. Prowlarr, indexers, and download clients are only needed when Chaptarr is off. The Reddit settings page walks through creating a script app, setting the redirect URI, and pasting the client id and secret for the r/Fantasy and r/printSF Discover rows.
+3. In **Settings**, add a Hardcover API token and connect Chaptarr. Prowlarr, indexers, and download clients are only needed when Chaptarr is off. Reddit no longer lets accounts create new apps. If a script or web app is still listed, the Reddit settings page explains how to reuse its client id and secret for the r/Fantasy and r/printSF Discover rows. Without those credentials, Discover uses public Goodreads fantasy and science fiction lists.
 4. Other people sign in with a local account.
 
 Ebook indexer categories are `7020` and `7000`. Audiobook categories are `3030` and `3000`. Add the broader Books category if a search finds nothing.
 
 ## Legal
 
-Leafarr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Hardcover, Open Library, and Reddit are separate projects. Leafarr is not affiliated with them.
+Leafarr is a search and automation tool. It does not host, index, or provide any content. You are responsible for complying with the laws of your country and the terms of the services you connect. Hardcover, Open Library, Reddit, and Goodreads are separate projects. Leafarr is not affiliated with them.
 
 ## License
 

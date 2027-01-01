@@ -25,11 +25,6 @@ const ERRORS = {
   hardcover_unreachable: 'Hardcover is not reachable.',
   hardcover_rate_limited: 'Hardcover rate-limited this request. Try again in a moment.',
   hardcover_error: 'Hardcover returned an error.',
-  reddit_not_configured: 'Add a Reddit app client id and secret in Settings first.',
-  reddit_bad_key: 'Reddit rejected the app credentials.',
-  reddit_unreachable: 'Reddit is not reachable.',
-  reddit_rate_limited: 'Reddit rate-limited this request. Try again in a moment.',
-  reddit_error: 'Reddit returned an error.',
   chaptarr_incomplete: 'Add the Chaptarr address and API key in Settings first.',
   chaptarr_bad_key: 'Chaptarr rejected the API key.',
   chaptarr_unreachable: 'Chaptarr is not reachable.',
@@ -925,7 +920,7 @@ function field(name, label, value, type = 'text') {
 
 async function renderSettings() {
   const s = await api('/api/settings');
-  const tabs = [['general', 'General'], ['hardcover', 'Hardcover'], ['reddit', 'Reddit'], ['chaptarr', 'Chaptarr'], ['downloads', 'Download clients'], ['indexers', 'Indexers'], ['notifications', 'Notifications'], ['about', 'About']];
+  const tabs = [['general', 'General'], ['hardcover', 'Hardcover'], ['chaptarr', 'Chaptarr'], ['downloads', 'Download clients'], ['indexers', 'Indexers'], ['notifications', 'Notifications'], ['about', 'About']];
   const ch = s.chaptarr || {};
   const profileOptions = (list, selected, type) => (list || []).filter((p) => !type || String(p.profileType) === String(type) || p.profileType === type).map((p) => `<option value="${p.id}" ${Number(selected) === Number(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
   const rootOptions = (list, selected) => (list || []).map((f) => `<option value="${esc(f.path)}" ${f.path === selected ? 'selected' : ''}>${esc(f.name || f.path)}</option>`).join('');
@@ -947,25 +942,6 @@ async function renderSettings() {
         <label class="check"><input type="checkbox" name="hardcoverOn" ${s.hardcover?.enabled ? 'checked' : ''}> Use Hardcover for search and Discover</label>
         ${field('hardcoverToken', s.hardcover?.hasApiToken ? 'API token (leave blank to keep)' : 'API token', '')}
         <button class="btn secondary" type="button" id="test-hardcover">Test</button> <span id="hardcover-test"></span>
-      </div>
-      <div class="panel" data-pane="reddit" ${settingsTab === 'reddit' ? '' : 'hidden'}><h2>Reddit</h2>
-        <div class="guide" id="reddit-setup-guide">
-          <h3>Reuse an existing Reddit app</h3>
-          <ol>
-            <li>Reddit no longer lets accounts create new OAuth apps. Do not use Create app, and do not delete an app that is still listed at <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener">reddit.com/prefs/apps</a>.</li>
-            <li>If a <strong>script</strong> or <strong>web app</strong> is still listed, reuse its client id and secret. An <strong>installed app</strong> has no secret. The optional username and password still need a script app.</li>
-            <li>The client id is the short string under the app name. The secret is the value labeled <strong>secret</strong>. Keep the secret private.</li>
-            <li>Paste the client id and secret below, turn on reading, save, and click Test. Those credentials fill the r/Fantasy and r/printSF mention rows.</li>
-            <li>If no script or web app is listed, leave Reddit off. Discover still fills fantasy and science fiction rows from public Goodreads lists, matched to the catalog so they can be requested.</li>
-          </ol>
-        </div>
-        <label class="check"><input type="checkbox" name="redditOn" ${s.reddit?.enabled ? 'checked' : ''}> Read r/Fantasy and r/printSF for Discover</label>
-        ${field('redditClientId', 'Client id', s.reddit?.clientId || '')}
-        ${field('redditClientSecret', s.reddit?.hasClientSecret ? 'Client secret (leave blank to keep)' : 'Client secret', '', 'password')}
-        ${field('redditUser', 'Script username (optional)', s.reddit?.username || '')}
-        ${field('redditPass', s.reddit?.hasPassword ? 'Script password (leave blank to keep)' : 'Script password (optional)', '', 'password')}
-        <p class="muted">An existing Reddit app is optional. Without one, Discover uses the public Goodreads fantasy and science fiction lists.</p>
-        <button class="btn secondary" type="button" id="test-reddit">Test</button> <span id="reddit-test"></span>
       </div>
       <div class="panel" data-pane="chaptarr" ${settingsTab === 'chaptarr' ? '' : 'hidden'}><h2>Chaptarr</h2>
         <label class="check"><input type="checkbox" name="chaptarrOn" ${ch.enabled ? 'checked' : ''}> Send approved requests to Chaptarr</label>
@@ -1057,10 +1033,6 @@ async function renderSettings() {
       },
       library: { folderTemplate: fd.get('folderTemplate') },
       hardcover: { enabled: !!fd.get('hardcoverOn'), apiToken: fd.get('hardcoverToken') },
-      reddit: {
-        enabled: !!fd.get('redditOn'), clientId: fd.get('redditClientId'), clientSecret: fd.get('redditClientSecret'),
-        username: fd.get('redditUser'), password: fd.get('redditPass'),
-      },
       chaptarr: {
         enabled: !!fd.get('chaptarrOn'), url: fd.get('chaptarrUrl'), apiKey: fd.get('chaptarrKey'),
         ebookRoot: fd.get('chaptarrEbookRoot'), audiobookRoot: fd.get('chaptarrAudioRoot'),
@@ -1092,17 +1064,6 @@ async function renderSettings() {
       const r = await api('/api/settings/test/hardcover', { method: 'POST', body: { apiToken: fd.get('hardcoverToken') } });
       document.getElementById('hardcover-test').textContent = r.username ? `Signed in as ${r.username}` : 'Connected';
     } catch (err) { document.getElementById('hardcover-test').textContent = err.message; }
-  };
-  const testReddit = document.getElementById('test-reddit');
-  if (testReddit) testReddit.onclick = async () => {
-    const fd = new FormData(document.getElementById('settings-form'));
-    try {
-      const r = await api('/api/settings/test/reddit', { method: 'POST', body: {
-        clientId: fd.get('redditClientId'), clientSecret: fd.get('redditClientSecret'),
-        username: fd.get('redditUser'), password: fd.get('redditPass'),
-      } });
-      document.getElementById('reddit-test').textContent = r.username ? `Signed in as ${r.username}` : (r.sample ? `Read “${r.sample}”` : 'Connected');
-    } catch (err) { document.getElementById('reddit-test').textContent = err.message; }
   };
   const fillChaptarr = (r) => {
     const setOpts = (name, html) => { const el = document.querySelector(`[name="${name}"]`); if (el) el.innerHTML = html; };

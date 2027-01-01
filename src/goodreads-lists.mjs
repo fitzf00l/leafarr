@@ -1,4 +1,4 @@
-// Public Goodreads community lists used when a new Reddit app cannot be created.
+// Public Goodreads community lists for Discover fantasy and science fiction rows.
 import { diskCache } from './disk-cache.mjs';
 import { decodeXml, fetchText, logWarn, stripHtml } from './util.mjs';
 

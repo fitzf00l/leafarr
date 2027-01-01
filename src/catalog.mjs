@@ -6,7 +6,6 @@ import * as hardcover from './hardcover.mjs';
 import { backoffUntil, forgive } from './hardcover-limit.mjs';
 import { isComicBook } from './hardcover.mjs';
 import { applyDiscoverFilters, catalogFiltersActive } from './discover-filters.mjs';
-import { isRedditRow, mentionedTitles, REDDIT_ROWS, redditRow } from './reddit-mentions.mjs';
 import { COMMUNITY_ROWS, communityRow, communityTitles, isCommunityRow } from './goodreads-lists.mjs';
 
 export const validBookId = (id) => /^(OL\d+W|HC\d+)$/.test(String(id || ''));
@@ -174,7 +173,6 @@ export function discoverPlan(genres, filters) {
   const hc = hardcover.hardcoverEnabled();
   const rows = hc ? hardcover.SHELVES.map(({ id, title }) => ({ id, title })) : [];
   rows.push({ id: 'trending', title: hc ? 'Trending this week' : 'Trending today' });
-  for (const row of REDDIT_ROWS) rows.push({ id: row.id, title: row.title });
   for (const row of COMMUNITY_ROWS) rows.push({ id: row.id, title: row.title });
   const genre = filters?.genre || '';
   const list = genre ? [genre] : (genres || []);
@@ -184,7 +182,7 @@ export function discoverPlan(genres, filters) {
     rows.push({ id: meta.id, title: meta.name });
   }
   if (!genre) return rows;
-  return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id) || redditRow(r.id)?.genre === genre || communityRow(r.id)?.genre === genre);
+  return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id) || communityRow(r.id)?.genre === genre);
 }
 
 async function matchMentionedBook(hit) {
@@ -225,11 +223,6 @@ async function rankedBooks(titles, limit, filters, rowId) {
   return applyDiscoverFilters(books, filters, { rowId }).slice(0, limit);
 }
 
-async function redditBooks(id, limit, filters) {
-  const titles = await mentionedTitles(id, Math.max(limit * 2, 48));
-  return rankedBooks(titles, limit, filters, redditRow(id)?.genre || id);
-}
-
 async function communityBooks(id, limit, filters) {
   const titles = await communityTitles(id, Math.max(limit * 2, 48));
   return rankedBooks(titles, limit, filters, communityRow(id)?.genre || id);
@@ -240,7 +233,6 @@ export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
 export async function discoverRow(id, limit, filters) {
   if (id === 'trending') return trendingBooks({ limit, filters });
   if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit, filters) : [];
-  if (isRedditRow(id)) return redditBooks(id, limit, filters);
   if (isCommunityRow(id)) return communityBooks(id, limit, filters);
   return subjectBooks(id, { limit, row: true, filters });
 }

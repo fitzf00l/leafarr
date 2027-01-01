@@ -11,9 +11,7 @@ import {
 } from './src/catalog.mjs';
 import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chaptarr.mjs';
 import { testHardcover } from './src/hardcover.mjs';
-import { mentionIndex } from './src/reddit-mentions.mjs';
 import { communityIndex } from './src/goodreads-lists.mjs';
-import { resetRedditBot, redditBotConfig, testRedditBot } from './src/reddit-bot.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
 import { discoverAll, discoverOne, discoverRowList, parseDiscoverFilters, shownRowItems } from './src/discover.mjs';
 import { flushDiskCaches } from './src/disk-cache.mjs';
@@ -62,9 +60,7 @@ const mask = (s) => {
   delete out.kavita;
   out.hardcover = out.hardcover || { enabled: false, apiToken: '' };
   out.hardcover.hasApiToken = !!out.hardcover.apiToken; out.hardcover.apiToken = '';
-  out.reddit = out.reddit || { enabled: false, clientId: '', clientSecret: '', username: '', password: '', userAgent: '' };
-  out.reddit.hasClientSecret = !!out.reddit.clientSecret; out.reddit.clientSecret = '';
-  out.reddit.hasPassword = !!out.reddit.password; out.reddit.password = '';
+  delete out.reddit;
   out.chaptarr = out.chaptarr || { enabled: false, url: '', apiKey: '' };
   out.chaptarr.hasApiKey = !!out.chaptarr.apiKey; out.chaptarr.apiKey = '';
   out.sab.hasApiKey = !!out.sab.apiKey; out.sab.apiKey = '';
@@ -115,19 +111,6 @@ function applySettings(body) {
       apiToken: keepKey(h.apiToken, s.hardcover?.apiToken || ''),
     };
     if (s.hardcover.apiToken && h.enabled === undefined) s.hardcover.enabled = true;
-  }
-  if (body.reddit) {
-    const r = body.reddit;
-    s.reddit = {
-      enabled: r.enabled !== undefined ? bool(r.enabled) : s.reddit?.enabled,
-      clientId: str(r.clientId, s.reddit?.clientId || ''),
-      clientSecret: keepKey(r.clientSecret, s.reddit?.clientSecret || ''),
-      username: str(r.username, s.reddit?.username || ''),
-      password: keepKey(r.password, s.reddit?.password || ''),
-      userAgent: str(r.userAgent, s.reddit?.userAgent || ''),
-    };
-    if (s.reddit.clientId && s.reddit.clientSecret && r.enabled === undefined) s.reddit.enabled = true;
-    resetRedditBot();
   }
   if (body.chaptarr) {
     const c = body.chaptarr;
@@ -452,7 +435,6 @@ route('GET', '/api/settings', ADMIN, () => ({ ...mask(state.settings), genres: G
 route('PUT', '/api/settings', ADMIN, async ({ body }) => {
   applySettings(body);
   await save.settings();
-  if (body.reddit) mentionIndex().catch(() => {});
   return { ...mask(state.settings), genres: GENRES, events: EVENTS };
 });
 route('POST', '/api/settings/folder-preview', ADMIN, ({ body }) => {
@@ -472,14 +454,6 @@ route('POST', '/api/settings/test/hardcover', ADMIN, async ({ body }) => testHar
   enabled: true,
   apiToken: keepKey(body.apiToken, state.settings.hardcover?.apiToken || ''),
 }));
-route('POST', '/api/settings/test/reddit', ADMIN, async ({ body }) => testRedditBot(redditBotConfig({
-  enabled: true,
-  clientId: body.clientId ?? state.settings.reddit?.clientId,
-  clientSecret: keepKey(body.clientSecret, state.settings.reddit?.clientSecret || ''),
-  username: body.username ?? state.settings.reddit?.username,
-  password: keepKey(body.password, state.settings.reddit?.password || ''),
-  userAgent: body.userAgent ?? state.settings.reddit?.userAgent,
-})));
 route('POST', '/api/settings/test/chaptarr', ADMIN, async ({ body }) => testChaptarr({
   url: trimUrl(body.url ?? state.settings.chaptarr?.url),
   apiKey: keepKey(body.apiKey, state.settings.chaptarr?.apiKey || ''),
@@ -572,7 +546,6 @@ try { parseFolderTemplate(state.settings.library?.folderTemplate); } catch (e) {
 }
 await startLibraryIndex();
 discoverRowList().catch(() => {});
-mentionIndex().catch(() => {});
 communityIndex().catch(() => {});
 server.listen(PORT, () => {
   log(`Leafarr ${VERSION} listening on port ${server.address().port}`);

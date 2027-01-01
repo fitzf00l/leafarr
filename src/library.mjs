@@ -8,7 +8,6 @@ import { background, logWarn, norm, UserError } from './util.mjs';
 import { watchAuthor, watchSeries } from './requests.mjs';
 
 const LOOKUP_LIMIT = 40;
-const AUTHOR_LIMIT = 100;
 
 const emptyLibrary = () => ({
   wizard: { completed: false, completedAt: null, completedBy: null },
@@ -242,7 +241,8 @@ function scanResult(index, grouped, useMatches, titles = []) {
 
 const matchable = (group) => group.name && group.name !== 'Unknown';
 
-function pendingLookups(kind, items, cap) {
+// Every author is looked up. Title and series lookups stop at the cap.
+function pendingLookups(kind, items, cap = Infinity) {
   const missing = [];
   const stale = [];
   for (const item of items) {
@@ -266,7 +266,7 @@ function planJob(job, index) {
   job.index = index;
   job.grouped = groupItems(index.items);
   job.titles = titleCandidates(job.grouped.authors);
-  job.authors = pendingLookups('author', job.grouped.authors.filter(matchable).sort((a, b) => a.name.localeCompare(b.name)), AUTHOR_LIMIT);
+  job.authors = pendingLookups('author', job.grouped.authors.filter(matchable).sort((a, b) => a.name.localeCompare(b.name)));
   job.titleTodo = pendingLookups('title', job.titles, LOOKUP_LIMIT);
   job.matching.total = job.authors.length + job.titleTodo.length + seriesTodo(job).length;
 }
@@ -487,7 +487,8 @@ async function recordSeries(user, item, ctx) {
 async function matchLater(list) {
   const lib = ensureLibraryState();
   for (const kind of ['author', 'series']) {
-    const items = list.filter((x) => x.kind === kind).slice(0, kind === 'author' ? AUTHOR_LIMIT : LOOKUP_LIMIT);
+    const found = list.filter((x) => x.kind === kind);
+    const items = kind === 'author' ? found : found.slice(0, LOOKUP_LIMIT);
     for (const item of items) {
       const hit = await lookup(kind, item);
       const rows = kind === 'author' ? lib.authors : lib.series;

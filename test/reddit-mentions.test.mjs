@@ -109,7 +109,7 @@ test('the Reddit bot reads both subreddits and Discover matches the counted book
   assert.ok(scifi.some((book) => book.id === 'OL3W'));
 
   const filtered = await discover.discoverRowList({ filters: { genre: 'fantasy' } });
-  assert.deepEqual(filtered.map((row) => row.id), ['trending', 'reddit-fantasy', 'fantasy']);
+  assert.deepEqual(filtered.map((row) => row.id), ['trending', 'reddit-fantasy', 'goodreads-fantasy', 'fantasy']);
 });
 
 test.after(() => reddit.close());

@@ -9,6 +9,15 @@ import { UserError } from './util.mjs';
 const FRESH = 30 * 60e3;
 const SHELF_FRESH = 10 * 60e3;
 const cache = diskCache('discover', { max: 120 });
+const progress = new Map();
+
+export function discoverProgress(id) {
+  return progress.get(String(id || '')) || { id: String(id || ''), stage: 'idle', label: '', done: 0, total: 0, matched: 0 };
+}
+
+function setProgress(id, patch) {
+  progress.set(String(id), { ...discoverProgress(id), id: String(id), ...patch });
+}
 
 export const shownRowItems = () => Math.min(48, Math.max(36, Number(state.settings.general.rowItems) || 36));
 const rowLimit = (hideOwned, filters) => ((hideOwned || discoverFiltersActive(filters)) ? shownRowItems() * 2 : shownRowItems());
@@ -22,7 +31,23 @@ async function withReadFlags(items, hideRead) {
 }
 
 async function fetchRow(id, limit, filters) {
-  const items = await discoverRow(id, limit, filters);
+  setProgress(id, { stage: 'load', label: 'Loading…', done: 0, total: 0, matched: 0, items: [] });
+  let items;
+  try {
+    items = await discoverRow(id, limit, filters, (next) => {
+      const { books, ...rest } = next || {};
+      setProgress(id, rest);
+      if (Array.isArray(books)) {
+        present({ id }, books, filters).then((shown) => {
+          setProgress(id, { items: shown });
+        }).catch(() => {});
+      }
+    });
+  } catch (e) {
+    setProgress(id, { stage: 'error', label: e.message || 'This row could not be loaded.' });
+    if (e.code === 'list_failed') throw new UserError('list_failed', { message: e.message }, 502);
+    throw e;
+  }
   // Empty shelves are stored so they are not asked for on every visit.
   if (!items.length && !isShelf(id)) {
     if (isCommunityRow(id)) {
@@ -34,6 +59,7 @@ async function fetchRow(id, limit, filters) {
       throw Object.assign(new Error('empty_row'), { code: 'empty_row' });
     }
   }
+  setProgress(id, { stage: 'done', label: '', done: items.length, total: items.length, matched: items.length });
   return items;
 }
 

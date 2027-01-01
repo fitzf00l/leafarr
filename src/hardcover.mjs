@@ -4,7 +4,7 @@ import { publisherNameMatches } from './discover-filters.mjs';
 import { state } from './store.mjs';
 import { cached, cancelled, isBackground, laneOf, langName, logWarn, priorityQueue, stripHtml, UserError } from './util.mjs';
 
-const API = 'https://api.hardcover.app/v1/graphql';
+const API = String(process.env.HARDCOVER_API || 'https://api.hardcover.app/v1/graphql').trim();
 const UA = 'Leafarr/0.4 (book request manager)';
 
 export const GENRE_SLUGS = {

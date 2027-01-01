@@ -109,8 +109,8 @@ test('Discover date and publisher filters stay on the same row requests', async 
 
 test('genre filter keeps shelves and trending, and only the chosen genre row', async () => {
   const rows = await discover.discoverRowList({ filters: parseDiscoverFilters({ genre: 'fantasy' }) });
-  assert.deepEqual(rows.map((r) => r.id), ['want-to-read', 'currently-reading', 'trending', 'goodreads-fantasy', 'fantasy']);
-  assert.deepEqual(catalog.discoverPlan(['fantasy', 'romance'], parseDiscoverFilters({ genre: 'fantasy' })).map((r) => r.id), ['want-to-read', 'currently-reading', 'trending', 'goodreads-fantasy', 'fantasy']);
+  assert.deepEqual(rows.map((r) => r.id), ['want-to-read', 'currently-reading', 'trending', 'goodreads-fantasy', 'portalist-fantasy', 'fantasy']);
+  assert.deepEqual(catalog.discoverPlan(['fantasy', 'romance'], parseDiscoverFilters({ genre: 'fantasy' })).map((r) => r.id), ['want-to-read', 'currently-reading', 'trending', 'goodreads-fantasy', 'portalist-fantasy', 'fantasy']);
 });
 
 test('hide-read uses the Hardcover Read list and fills from the wider row', async () => {

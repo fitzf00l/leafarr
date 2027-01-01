@@ -10,7 +10,7 @@ process.env.LIBRARY_DIR = path.join(root, 'library');
 process.env.AUDIOBOOK_DIR = path.join(root, 'audiobooks');
 process.env.HARDCOVER_API_TOKEN = 'test-token';
 process.env.DISCOVER_GENRES = 'fantasy';
-process.env.HARDCOVER_BACKGROUND_GAP = '0';
+process.env.HARDCOVER_PACING = 'off';
 
 const calls = [];
 let delay = 0;
@@ -25,10 +25,10 @@ globalThis.fetch = async (_url, opts) => {
   calls.push({ query, variables });
   if (delay) await new Promise((ok) => setTimeout(ok, delay));
   const data = {};
-  for (const [, alias, v, type] of query.matchAll(/(\w+): search\(query: \$(\w+), query_type: "(\w+)"/g)) {
-    const name = variables[v];
+  for (const [, type] of query.matchAll(/search\(query: \$q, query_type: "(\w+)"/g)) {
+    const name = variables.q;
     const id = [...name].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 100000, 7) + 1;
-    data[alias] = { results: { hits: type === 'Author' ? [{ document: { id, name } }] : type === 'Series' ? [{ document: { id, name } }] : [] } };
+    data.search = { results: { hits: type === 'Author' ? [{ document: { id, name } }] : type === 'Series' ? [{ document: { id, name } }] : [] } };
   }
   if (query.includes('books_trending')) data.books_trending = { ids: Array.from({ length: 100 }, (_, i) => i + 1) };
   if (query.includes('user_books')) data.me = [{ user_books: [] }];
@@ -139,7 +139,7 @@ test('wizard scan returns folders first, matches in the background, and reuses m
   assert.equal(done.matching.state, 'done');
   assert.ok(done.authors.every((a) => a.matched));
   assert.deepEqual(done.authors.map((a) => a.key), started.authors.map((a) => a.key));
-  assert.equal(calls.filter((c) => c.query.includes('"Author"')).length, 1);
+  assert.equal(calls.filter((c) => c.query.includes('"Author"')).length, 3);
   assert.ok(!calls.some((c) => c.query.includes('contributions')));
 
   calls.length = 0;

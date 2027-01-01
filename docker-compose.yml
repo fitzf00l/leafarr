@@ -12,5 +12,7 @@ services:
       LIBRARY_DIR: /media/Books
       AUDIOBOOK_DIR: /media/Audiobooks
       HARDCOVER_API_TOKEN:
+      REDDIT_CLIENT_ID:
+      REDDIT_CLIENT_SECRET:
       PUID: 1000
       PGID: 1000

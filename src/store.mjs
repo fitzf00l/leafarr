@@ -80,6 +80,14 @@ function settingsFromEnv() {
       enabled: env.HARDCOVER_ENABLED !== 'false' && !!env.HARDCOVER_API_TOKEN,
       apiToken: env.HARDCOVER_API_TOKEN || '',
     },
+    reddit: {
+      enabled: env.REDDIT_ENABLED !== 'false' && !!(env.REDDIT_CLIENT_ID && env.REDDIT_CLIENT_SECRET),
+      clientId: env.REDDIT_CLIENT_ID || '',
+      clientSecret: env.REDDIT_CLIENT_SECRET || '',
+      username: env.REDDIT_USERNAME || '',
+      password: env.REDDIT_PASSWORD || '',
+      userAgent: env.REDDIT_USER_AGENT || '',
+    },
     chaptarr: {
       enabled: !!env.CHAPTARR_URL,
       url: trimUrl(env.CHAPTARR_URL),
@@ -165,6 +173,7 @@ export async function loadState() {
         preferredAudioFormats: stored.general?.preferredAudioFormats || seed.general.preferredAudioFormats,
       },
       hardcover: { ...seed.hardcover, ...stored.hardcover },
+      reddit: { ...seed.reddit, ...stored.reddit },
       chaptarr: { ...seed.chaptarr, ...stored.chaptarr },
       library: { ...seed.library, ...stored.library },
       sab: { ...seed.sab, ...stored.sab },
@@ -180,6 +189,7 @@ export async function loadState() {
     : seed;
   if (state.settings.kavita) delete state.settings.kavita;
   if (!state.settings.chaptarr) state.settings.chaptarr = { ...seed.chaptarr };
+  if (!state.settings.reddit) state.settings.reddit = { ...seed.reddit };
   if (!state.settings.prowlarr.audioCategories) state.settings.prowlarr.audioCategories = seed.prowlarr.audioCategories;
   state.settings.indexers = (state.settings.indexers || []).map((ix) => ({
     ...ix, audioCategories: ix.audioCategories || '3030,3000',

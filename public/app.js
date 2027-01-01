@@ -285,14 +285,35 @@ function renderRegister() {
   document.getElementById('to-login').onclick = () => renderLogin();
 }
 
+function rowProgressHtml(row) {
+  const total = Number(row.progress?.total) || 0;
+  const done = Number(row.progress?.done) || 0;
+  const label = row.progress?.label || 'Loading…';
+  const matched = Number(row.progress?.matched) || 0;
+  const detail = total ? `${esc(label)} · ${matched} found` : esc(label);
+  const bar = total ? `<progress max="${total}" value="${Math.min(done, total)}"></progress>` : '';
+  return `<div class="row-progress"><p class="row-placeholder">${detail}</p>${bar}</div>`;
+}
+
 function rowsHtml(rows) {
-  return rows.map((r) => (r.loading
-    ? `<div data-loading><div class="row-head"><h2>${esc(r.title)}</h2></div><p class="row-placeholder">Loading…</p></div>`
-    : `<div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
-    ${booksBlock(r.items, 'row')}`)).join('');
+  return rows.map((r) => {
+    if (r.loading) {
+      const found = r.items?.length ? booksBlock(r.items, 'row') : '';
+      return `<div data-row="${esc(r.id)}" data-loading><div class="row-head"><h2>${esc(r.title)}</h2>${r.items?.length ? `<span class="count">${r.items.length}</span>` : ''}</div>${rowProgressHtml(r)}${found}</div>`;
+    }
+    if (r.error && !r.items?.length) {
+      return `<div data-row="${esc(r.id)}"><div class="row-head"><h2>${esc(r.title)}</h2></div><p class="err">${esc(r.error)}</p></div>`;
+    }
+    return `<div data-row="${esc(r.id)}"><div class="row-head"><h2>${esc(r.title)}</h2><span class="count">${r.items.length}</span></div>
+    ${booksBlock(r.items, 'row')}</div>`;
+  }).join('');
 }
 
 const ownedBook = (book) => book.library?.ebook?.state === 'available' || book.library?.audiobook?.state === 'available';
+const hardcoverBookUrl = (book) => {
+  const id = String(book?.id || '').match(/^HC(\d+)$/i);
+  return id ? `https://hardcover.app/id/book/${id[1]}` : '';
+};
 
 function setupBanner() {
   const lib = status.library;
@@ -425,17 +446,58 @@ function syncDiscoverToolbar() {
   }
 }
 
+const DISCOVER_SCROLL_KEY = 'leafarr.discoverScroll';
+let discoverScroll = loadDiscoverScroll();
+let restoreDiscoverPage = false;
+
+function loadDiscoverScroll() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DISCOVER_SCROLL_KEY) || '{}');
+    return { page: Number(saved.page) || 0, rows: saved.rows && typeof saved.rows === 'object' ? saved.rows : {} };
+  } catch {
+    return { page: 0, rows: {} };
+  }
+}
+
+function rememberDiscoverScroll() {
+  const box = document.getElementById('discover-rows');
+  if (!box) return;
+  const rows = { ...discoverScroll.rows };
+  box.querySelectorAll('[data-row]').forEach((el) => {
+    const strip = el.querySelector('.row');
+    if (strip) rows[el.dataset.row] = strip.scrollLeft;
+  });
+  discoverScroll = { page: window.scrollY, rows };
+  sessionStorage.setItem(DISCOVER_SCROLL_KEY, JSON.stringify(discoverScroll));
+}
+
+function restoreDiscoverScroll() {
+  const box = document.getElementById('discover-rows');
+  if (!box) return;
+  box.querySelectorAll('[data-row]').forEach((el) => {
+    const strip = el.querySelector('.row');
+    const left = Number(discoverScroll.rows?.[el.dataset.row]);
+    if (strip && Number.isFinite(left)) strip.scrollLeft = left;
+  });
+  if (restoreDiscoverPage) {
+    window.scrollTo(0, discoverScroll.page || 0);
+    restoreDiscoverPage = false;
+  }
+}
+
 function drawDiscover() {
+  rememberDiscoverScroll();
   const limit = Number(config.rowItems) || 36;
-  const rows = discoverRowsCache.filter((r) => r.loading || r.items?.length).map((r) => ({
+  const rows = discoverRowsCache.filter((r) => r.loading || r.error || r.items?.length).map((r) => ({
     ...r,
-    items: r.loading ? [] : (hideOwned ? r.items.filter((b) => !ownedBook(b)) : r.items).slice(0, limit),
+    items: r.error ? (r.items || []) : (hideOwned ? (r.items || []).filter((b) => !ownedBook(b)) : (r.items || [])).slice(0, r.loading ? undefined : limit),
   }));
   const empty = discoverFiltersActive() ? 'No books match these filters.' : 'Nothing to discover yet.';
   ensureDiscoverShell();
   syncDiscoverToolbar();
   const box = document.getElementById('discover-rows');
   if (box) box.innerHTML = rows.length ? rowsHtml(rows) : `<p class="muted">${empty}</p>`;
+  restoreDiscoverScroll();
   bindViewToggle(drawDiscover);
 }
 
@@ -446,22 +508,50 @@ const rowUrl = (id, wide) => `/api/discover/row${discoverFilterQuery({ id, hideO
 
 function loadDiscoverRows(run, ids, wide) {
   const job = discoverQueue.then(async () => {
-    for (const id of ids) {
-      if (run !== discoverRun || !discoverOpen) return;
+    const pending = ids.filter((id) => {
       const before = discoverRowsCache.find((r) => r.id === id);
-      if (wide && ((!hideOwned && !discoverFiltersActive()) || before?.wide)) continue;
-      let row;
-      try { row = await api(rowUrl(id, wide)); } catch (err) {
-        if (err.code === 'unauthorized') throw err;
-        row = { id, items: [], error: err.message };
-      }
+      return !(wide && ((!hideOwned && !discoverFiltersActive()) || before?.wide));
+    });
+    const poll = setInterval(() => {
       if (run !== discoverRun || !discoverOpen) return;
-      discoverRowsCache = discoverRowsCache.map((r) => {
-        if (r.id !== id) return r;
-        if (row.error && r.items?.length) return r;
-        return { ...r, ...row, loading: false, wide };
-      });
-      drawDiscover();
+      const loading = discoverRowsCache.filter((r) => r.loading && pending.includes(r.id));
+      Promise.all(loading.map((r) => api(`/api/discover/progress?id=${encodeURIComponent(r.id)}`).catch(() => null))).then((rows) => {
+        if (run !== discoverRun || !discoverOpen) return;
+        let changed = false;
+        for (const progress of rows) {
+          if (!progress || progress.stage === 'idle' || progress.stage === 'done') continue;
+          discoverRowsCache = discoverRowsCache.map((r) => {
+            if (r.id !== progress.id || !r.loading) return r;
+            changed = true;
+            return { ...r, progress, items: progress.items?.length ? progress.items : r.items };
+          });
+        }
+        if (changed) drawDiscover();
+      }).catch(() => {});
+    }, 400);
+    const queue = [...pending];
+    const worker = async () => {
+      while (queue.length) {
+        if (run !== discoverRun || !discoverOpen) return;
+        const id = queue.shift();
+        let row;
+        try { row = await api(rowUrl(id, wide)); } catch (err) {
+          if (err.code === 'unauthorized') throw err;
+          row = { id, items: [], error: err.message };
+        }
+        if (run !== discoverRun || !discoverOpen) return;
+        discoverRowsCache = discoverRowsCache.map((r) => {
+          if (r.id !== id) return r;
+          if (row.error && r.items?.length) return r;
+          return { ...r, ...row, loading: false, wide };
+        });
+        drawDiscover();
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, queue.length || 1) }, () => worker()));
+    } finally {
+      clearInterval(poll);
     }
   });
   discoverQueue = job.catch(() => {});
@@ -479,6 +569,8 @@ async function fillOwnedRows() {
 async function renderDiscover() {
   const run = ++discoverRun;
   discoverOpen = true;
+  restoreDiscoverPage = true;
+  discoverScroll = loadDiscoverScroll();
   if (!discoverGenres.length) discoverGenres = await api('/api/genres').catch(() => []);
   if (run !== discoverRun || !discoverOpen) return;
   if (discoverRowsCache.length) drawDiscover();
@@ -491,7 +583,7 @@ async function renderDiscover() {
   }
   const list = await api(`/api/discover/rows${discoverFilterQuery()}`);
   if (run !== discoverRun || !discoverOpen) return;
-  discoverRowsCache = list.map((r) => (r.items ? r : { ...r, items: [], loading: true }));
+  discoverRowsCache = list.map((r) => (r.items ? r : { ...r, items: [], loading: true, progress: { label: 'Waiting…', done: 0, total: 0, matched: 0 } }));
   drawDiscover();
   await loadDiscoverRows(run, list.filter((r) => !r.items).map((r) => r.id), false);
   if (run !== discoverRun || !discoverOpen) return;
@@ -722,6 +814,7 @@ async function renderBook(id, editionFromHash = '', mediaFromHash = 'ebook') {
           <h1>${esc(book.title)}</h1>
           ${book.series?.title ? `<p class="facts">${book.series.id ? `<a class="series-link" href="#/series/${esc(book.series.id)}">${esc(book.series.title)}</a>` : esc(book.series.title)}${book.series.seq ? `, Book ${esc(book.series.seq)}` : ''}</p>` : ''}
           <p class="facts">by ${(book.authors || []).map((name, i) => book.authorIds?.[i] ? `<a class="series-link" href="#/author/${esc(book.authorIds[i])}">${esc(name)}</a>` : esc(name)).join(', ') || 'Unknown'}${book.pages ? ` · ${esc(book.pages)} pages` : ''}${book.year ? ` · ${esc(book.year)}` : ''}</p>
+          ${hardcoverBookUrl(book) ? `<p class="facts"><a class="series-link" href="${esc(hardcoverBookUrl(book))}" target="_blank" rel="noopener noreferrer">View on Hardcover</a></p>` : ''}
           <div class="format-pick">
             <button type="button" data-media="ebook" class="${mediaType === 'ebook' ? 'active' : ''}">Ebook</button>
             <button type="button" data-media="audiobook" class="${mediaType === 'audiobook' ? 'active' : ''}">Audiobook</button>
@@ -754,6 +847,7 @@ async function renderBook(id, editionFromHash = '', mediaFromHash = 'ebook') {
         <div><span>Released</span><strong>${esc(book.year || '—')}</strong></div>
         <div><span>ISBN</span><strong>${esc(book.isbn || '—')}</strong></div>
         <div><span>Rating</span><strong>${book.rating ? `★ ${Number(book.rating).toFixed(1)}` : '—'}</strong></div>
+        ${hardcoverBookUrl(book) ? `<div><span>Hardcover</span><strong><a class="series-link" href="${esc(hardcoverBookUrl(book))}" target="_blank" rel="noopener noreferrer">Open book page</a></strong></div>` : ''}
       </aside>
     </div>`;
     view.querySelectorAll('[data-media]').forEach((el) => el.onclick = () => { location.hash = bookQs(el.dataset.media); });
@@ -1556,6 +1650,7 @@ async function doLogout() {
 }
 
 async function route() {
+  if (discoverOpen) rememberDiscoverScroll();
   discoverOpen = false;
   discoverRun += 1;
   if (status.setupRequired) return renderSetup();

@@ -56,6 +56,7 @@ async function withServer(fn) {
       DATA_DIR: path.join(dir, 'data'),
       LIBRARY_DIR: path.join(dir, 'library'),
       AUDIOBOOK_DIR: path.join(dir, 'audiobooks'),
+      GOODREADS_REFRESH: 'off',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

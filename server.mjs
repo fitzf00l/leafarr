@@ -13,7 +13,7 @@ import { chaptarrAvailability, chaptarrEnabled, testChaptarr } from './src/chapt
 import { testHardcover } from './src/hardcover.mjs';
 import { communityIndex } from './src/goodreads-lists.mjs';
 import { findReleases, testIndexer, testProwlarr } from './src/indexers.mjs';
-import { discoverAll, discoverOne, discoverRowList, parseDiscoverFilters, shownRowItems } from './src/discover.mjs';
+import { discoverAll, discoverOne, discoverProgress, discoverRowList, parseDiscoverFilters, shownRowItems } from './src/discover.mjs';
 import { flushDiskCaches } from './src/disk-cache.mjs';
 import {
   addOwned, cancelScan, finishWizard, libraryCounts, libraryStatus, ownedLibrary, scanLibrary, scanProgress, startScan,
@@ -292,6 +292,7 @@ const annotateRow = async (row) => (row.items ? { ...row, items: await annotate(
 route('GET', '/api/discover', USER, async ({ url }) => Promise.all((await discoverAll({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
 route('GET', '/api/discover/rows', USER, async ({ url }) => Promise.all((await discoverRowList({ hideOwned: hideOwned(url), filters: discoverFilters(url) })).map(annotateRow)));
 route('GET', '/api/discover/row', USER, async ({ url }) => annotateRow(await discoverOne(url.searchParams.get('id') || '', { hideOwned: hideOwned(url), filters: discoverFilters(url) })));
+route('GET', '/api/discover/progress', USER, ({ url }) => discoverProgress(url.searchParams.get('id') || ''));
 route('GET', '/api/lists', USER, async () => {
   if (catalogName() !== 'Hardcover') return [];
   const rows = [await discoverOne('want-to-read'), await discoverOne('currently-reading')];

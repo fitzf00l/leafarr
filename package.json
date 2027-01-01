@@ -1,6 +1,6 @@
 {
   "name": "leafarr",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "description": "Request ebooks and audiobooks through Chaptarr, Hardcover, and Open Library",
   "type": "module",
   "main": "server.mjs",

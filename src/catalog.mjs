@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import { state } from './store.mjs';
 import { cached, cleanTitle, fetchJson, isBackground, langName, norm, priorityQueue, stripHtml } from './util.mjs';
+import { diskCache } from './disk-cache.mjs';
 import * as hardcover from './hardcover.mjs';
 import { backoffUntil, forgive } from './hardcover-limit.mjs';
 import { isComicBook } from './hardcover.mjs';
@@ -185,9 +186,19 @@ export function discoverPlan(genres, filters) {
   return rows.filter((r) => r.id === 'trending' || r.id === genre || hardcover.SHELVES.some((s) => s.id === r.id) || communityRow(r.id)?.genre === genre);
 }
 
+const matchCache = diskCache('catalog-matches', { max: 4000 });
+const MATCH_HIT = 7 * 24 * 60 * 60e3;
+const MATCH_MISS = 24 * 60 * 60e3;
+
 async function matchMentionedBook(hit) {
   const title = String(hit?.title || '').trim();
   if (!title) return null;
+  await matchCache.load();
+  const key = `${catalogId()}:${norm(cleanTitle(title))}:${norm(hit.author || '')}`;
+  const stored = matchCache.get(key);
+  if (stored && Date.now() - stored.at < (stored.value?.miss ? MATCH_MISS : MATCH_HIT)) {
+    return stored.value?.miss ? null : { ...stored.value, mentions: hit.mentions || 0 };
+  }
   const query = [title, hit.author].filter(Boolean).join(' ');
   const books = await searchCatalog(query, { limit: 6 }).catch(() => []);
   const want = norm(cleanTitle(title));
@@ -206,34 +217,58 @@ async function matchMentionedBook(hit) {
   }
   scored.sort((a, b) => b.score - a.score);
   const match = scored[0]?.book;
+  matchCache.set(key, match || { miss: true });
   return match ? { ...match, mentions: hit.mentions || 0 } : null;
 }
 
-async function rankedBooks(titles, limit, filters, rowId) {
+async function rankedBooks(titles, limit, filters, rowId, onProgress) {
   const books = [];
   const seen = new Set();
-  for (const hit of titles) {
-    if (books.length >= limit && !catalogFiltersActive(filters)) break;
-    const book = await matchMentionedBook(hit);
-    if (!book || seen.has(book.id) || isComicBook(book)) continue;
-    if (/\b(boxed set|box set|omnibus|complete matching)\b/i.test(book.title || '')) continue;
-    seen.add(book.id);
-    books.push(book);
-  }
-  return applyDiscoverFilters(books, filters, { rowId }).slice(0, limit);
+  const lanes = hardcover.hardcoverEnabled() ? 1 : 4;
+  let cursor = 0;
+  let done = 0;
+  const kept = () => applyDiscoverFilters(books, filters, { rowId });
+  const enough = () => kept().length >= limit;
+  const report = () => onProgress?.({
+    stage: 'match',
+    label: `Matching ${done} of ${titles.length}`,
+    done,
+    total: titles.length,
+    matched: kept().length,
+    books: kept().slice(0, limit),
+  });
+  const worker = async () => {
+    while (cursor < titles.length && !enough()) {
+      const hit = titles[cursor];
+      cursor += 1;
+      const book = await matchMentionedBook(hit);
+      done += 1;
+      if (book && !seen.has(book.id) && !isComicBook(book) && !/\b(boxed set|box set|omnibus|complete matching)\b/i.test(book.title || '')) {
+        seen.add(book.id);
+        books.push(book);
+      }
+      report();
+      if (enough()) break;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(lanes, titles.length || 1) }, () => worker()));
+  return kept().slice(0, limit);
 }
 
-async function communityBooks(id, limit, filters) {
-  const titles = await communityTitles(id, Math.max(limit * 2, 48));
-  return rankedBooks(titles, limit, filters, communityRow(id)?.genre || id);
+async function communityBooks(id, limit, filters, onProgress) {
+  onProgress?.({ stage: 'list', label: 'Reading the list…', done: 0, total: 0, matched: 0, books: [] });
+  const titles = await communityTitles(id, Math.max(limit * 2, catalogFiltersActive(filters) ? 120 : 48));
+  onProgress?.({ stage: 'match', label: `Matching 0 of ${titles.length}`, done: 0, total: titles.length, matched: 0, books: [] });
+  return rankedBooks(titles, limit, filters, communityRow(id)?.genre || id, onProgress);
 }
 
 export const isShelf = (id) => hardcover.SHELVES.some((x) => x.id === id);
 
-export async function discoverRow(id, limit, filters) {
+export async function discoverRow(id, limit, filters, onProgress) {
   if (id === 'trending') return trendingBooks({ limit, filters });
   if (isShelf(id)) return hardcover.hardcoverEnabled() ? hardcover.shelfRow(id, limit, filters) : [];
-  if (isCommunityRow(id)) return communityBooks(id, limit, filters);
+  if (isCommunityRow(id)) return communityBooks(id, limit, filters, onProgress);
+  onProgress?.({ stage: 'catalog', label: 'Loading books…', done: 0, total: 0, matched: 0 });
   return subjectBooks(id, { limit, row: true, filters });
 }
 

@@ -23,6 +23,14 @@ test('maps a Hardcover search hit onto a catalog card', () => {
   assert.equal(book.series.title, 'Dune');
   assert.equal(book.series.id, 'HC1150');
   assert.equal(validBookId(book.id), true);
+  assert.equal(book.slug, 'dune');
+});
+
+test('book view can link a known Hardcover id', async () => {
+  const app = await (await import('node:fs/promises')).readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(app, /hardcover\.app\/id\/book\//);
+  assert.match(app, /View on Hardcover/);
+  assert.match(app, /\^HC\(\\d\+\)\$/);
 });
 
 test('maps a Hardcover book record with cached contributors', () => {
